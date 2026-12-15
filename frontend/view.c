@@ -404,7 +404,7 @@ void draw(View *v) {
     if (m->count) SDL_snprintf(count,sizeof count,"%u",m->count);
     PanelKind type=current->panels[t->focus].kind;
     const char *mode=type==PANEL_TERMINAL ? "TERMINAL" : type==PANEL_EXPLORER ? "EXPLORER" : modes[m->mode];
-    if (m->seeking) mode="CHARACTER";
+    if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "REPLACE CHAR" : "CHARACTER";
     if (v->moving) mode="MOVE";
     SDL_snprintf(status,sizeof status,"%s%s%s%s",*v->sequence ? v->sequence : mode,
                  m->pending==YANK ? "  YANK" : m->pending==DELETE_OP ? "  DELETE" : m->pending==CHANGE_OP ? "  CHANGE" : "",

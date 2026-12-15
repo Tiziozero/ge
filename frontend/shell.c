@@ -136,7 +136,11 @@ void shell_input(Shell *s, const char *token, bool printable) {
         if (strlen(token)<sizeof s->command-len) strcpy(s->command+len,token);
     } else if (!strcmp(token,"Escape")) s->editing=false;
     else if (!strcmp(token,"Return")) shell_start(s);
-    else if (!strcmp(token,"Backspace") && len) {
+    else if (!strcmp(token,"Backspace")) {
+        if (!len) {
+            s->editing=false;
+            return;
+        }
         do { len--; } while (len && (s->command[len]&0xc0)==0x80);
         s->command[len]=0;
     } else if (!strcmp(token,"Ctrl+v")) {

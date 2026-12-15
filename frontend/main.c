@@ -384,7 +384,13 @@ static void dispatch(App *a, const char *name, bool printable) {
         return;
     }
     if (m->seeking && printable) {
-        SDL_strlcpy(m->target,name,sizeof m->target);
+        const char *end=name;
+        SDL_StepUTF8(&end,NULL);
+        size_t width=(size_t)(end-name);
+        if (width && width<sizeof m->target) {
+            memcpy(m->target,name,width);
+            m->target[width]=0;
+        } else m->target[0]=0;
         if (!execute(m,e,m->seeking)) error(a,"Out of memory.");
         return;
     }

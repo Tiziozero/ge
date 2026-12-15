@@ -1,5 +1,4 @@
-# Settings. Use an unquoted monospace font path or auto.
-# Example: @font C:/Windows/Fonts/consola.ttf
+# Appearance
 @font CascadiaMono.ttf
 @font_size 16
 @resize_step 24
@@ -24,52 +23,29 @@
 @color selection #403d52
 @color divider   #524f67
 
-all Ctrl+Plus zoom_in
-all Ctrl+Minus zoom_out
-all Ctrl+0 zoom_reset
-all Alt+Left swap_left
-all Alt+Right swap_right
-all Alt+Up swap_up
-all Alt+Down swap_down
-
-# mode   key   action
-all Escape normal
-all Left left
-all Right right
-all Up up
-all Down down
-all Home line_start
-all End line_end
-all Ctrl+o open
-all Ctrl+s save
-all Ctrl+Shift+s save_as
-all Ctrl+v paste
-all Ctrl+Shift+v paste
-all Ctrl+Shift+c copy_os
-all Ctrl+Backslash split_right
-all Ctrl+Shift+Backslash split_down
-all Ctrl+Tab cycle
-all Ctrl+c normal
-all Alt+v split_right
-all Alt+s split_down
-all Alt+q close_view
-all Alt+e explorer
-all Alt+t terminal
-normal Alt+g,t terminal
-all Alt+Shift+h size_left
-all Alt+Shift+l size_right
-all Alt+Shift+k size_up
-all Alt+Shift+j size_down
-normal g,e explorer
-normal g,t terminal
-all Ctrl+t new_tab
-all Ctrl+Shift+w close_tab
+# Alt. Focus, arrange and navigate the workspace.
 all Alt+h focus_left
 all Alt+j focus_down
 all Alt+k focus_up
 all Alt+l focus_right
-all Ctrl+d half_down
-all Ctrl+u half_up
+all Alt+w cycle
+
+all Alt+Left swap_left
+all Alt+Right swap_right
+all Alt+Up swap_up
+all Alt+Down swap_down
+all Alt+Shift+h size_left
+all Alt+Shift+j size_down
+all Alt+Shift+k size_up
+all Alt+Shift+l size_right
+
+all Alt+v split_right
+all Alt+s split_down
+all Alt+e explorer
+all Alt+t terminal
+all Alt+q close_view
+all Alt+n new_tab
+all Alt+Shift+q close_tab
 all Alt+1 tab_1
 all Alt+2 tab_2
 all Alt+3 tab_3
@@ -79,7 +55,37 @@ all Alt+6 tab_6
 all Alt+7 tab_7
 all Alt+8 tab_8
 all Alt+9 tab_9
+
+# Alt. Navigate the active buffer or find a destination.
+all Alt+d half_down
+all Alt+u half_up
+all Alt+f find
+all Alt+p find_file
+all Alt+g grep
+
+# Ctrl+Shift. File actions and OS clipboard.
+all Ctrl+Shift+o open
+all Ctrl+Shift+s save
+all Ctrl+Shift+a save_as
+all Ctrl+Shift+c copy_os
+all Ctrl+Shift+v paste
+
+# Display and configuration.
+all Ctrl+Plus zoom_in
+all Ctrl+Minus zoom_out
+all Ctrl+0 zoom_reset
 all F5 reload
+
+# Modal editing and basic text movement.
+# mode   key   action
+all Escape normal
+all Left left
+all Right right
+all Up up
+all Down down
+all Home line_start
+all End line_end
+all Ctrl+c normal
 
 insert Return newline
 insert Tab tab
@@ -101,6 +107,7 @@ normal A append_end
 normal v visual
 normal V visual_line
 normal x cut
+normal r replace_char
 normal X cut_back
 normal s substitute
 normal S change_line
@@ -143,12 +150,9 @@ normal Ctrl+r redo
 normal Ctrl+Shift+r other_branch
 normal : command
 
-all Ctrl+f find
 normal n find_next
 normal ? find_prev
 normal N find_prev
-all Ctrl+p find_file
-all Ctrl+g grep
 normal e word_end
 normal f find_char
 normal F find_back

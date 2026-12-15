@@ -12,7 +12,7 @@ static const char *names[] = {
     "left","right","up","down","line_start","line_end","word","back_word","word_end","find_char","find_back","till","till_back",
     "backspace","delete_next","newline","tab",
     "open_below","open_above","yank","yank_line","put_after","put_before",
-    "undo","redo","other_branch","command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
+    "undo","redo","other_branch","replace_char","command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
     "focus_left","focus_right","focus_up","focus_down","new_tab","close_tab",
     "tab_1","tab_2","tab_3","tab_4","tab_5","tab_6","tab_7","tab_8","tab_9",
     "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","copy_os",
@@ -270,9 +270,31 @@ static bool seek_char(Document *d, size_t *pos, Command cmd, const char *target,
     return true;
 }
 
+static bool replace_chars(Editor *e, unsigned count, const char *character) {
+    Document *doc=&e->doc;
+    Pane *pane=focused(e);
+    size_t start=pane->cursor, end=start;
+    size_t limit=line_end(doc,start), width=strlen(character);
+    if (!width) return true;
+    for (unsigned i=0; i<count; i++) {
+        if (end>=limit) return true;
+        end=next_char(doc,end);
+    }
+
+    size_t length=count*width;
+    char *text=malloc(length+1);
+    if (!text) return false;
+    for (size_t i=0; i<length; i+=width) memcpy(text+i,character,width);
+    text[length]=0;
+    bool ok=replace(e,start,end,text);
+    free(text);
+    if (ok) pane->cursor=start+length-width;
+    return ok;
+}
+
 bool execute(Modal *m, Editor *e, Command cmd) {
     bool seeking=cmd>=CHAR_F && cmd<=TILL_BACK;
-    if (seeking && !m->seeking) {
+    if ((seeking || (cmd==REPLACE_CHAR && !m->pending)) && !m->seeking) {
         m->seeking=cmd;
         return true;
     }
@@ -296,6 +318,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
     }
     bool motion=cmd>=MOVE_LEFT && cmd<=TILL_BACK;
     if (op && !motion && cmd!=op) return true;
+    if (cmd==REPLACE_CHAR) return replace_chars(e,count,m->target);
     if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) {
         while (count--) history_step(e,cmd!=UNDO_EDIT,cmd==OTHER_BRANCH);
         m->mode=NORMAL;
