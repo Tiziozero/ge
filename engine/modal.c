@@ -15,16 +15,46 @@ static const char *names[] = {
     "undo","redo","other_branch","command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
     "focus_left","focus_right","focus_up","focus_down","new_tab","close_tab",
     "tab_1","tab_2","tab_3","tab_4","tab_5","tab_6","tab_7","tab_8","tab_9",
-    "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","reload"
+    "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","copy_os",
+    "zoom_in","zoom_out","zoom_reset","swap_left","swap_right","swap_up","swap_down","reload"
 };
 
+static const Theme rose_pine = {{
+    0x191724, 0x1f1d2e, 0x26233a, 0x6e6a86, 0x908caa,
+    0xe0def4, 0xeb6f92, 0xf6c177, 0xebbcba, 0x31748f, 0x9ccfd8,
+    0xc4a7e7, 0x21202e, 0x403d52, 0x524f67
+}, true, true};
+
+static const Theme classic = {{
+    0x181b21, 0x111419, 0x232832, 0x949faf, 0x949faf,
+    0xd3dae5, 0x8ed7bd, 0x8ed7bd, 0x8ed7bd, 0x365574, 0x8ed7bd,
+    0x8ed7bd, 0x20252e, 0x365574, 0x48505d
+}, false, false};
+
+static bool set_color(Theme *theme,const char *value) {
+    static const char *roles[THEME_COUNT]={
+        "base","surface","overlay","muted","subtle","text","love","gold",
+        "rose","pine","foam","iris","line","selection","divider"
+    };
+    char name[24],hex[8],extra;
+    if (sscanf(value,"%23s %7s %c",name,hex,&extra)!=2 || hex[0]!='#' ||
+        strlen(hex)!=7 || strspn(hex+1,"0123456789abcdefABCDEF")!=6) return false;
+    for (int i=0;i<THEME_COUNT;i++) {
+        if (strcmp(name,roles[i])) continue;
+        theme->colors[i]=(unsigned)strtoul(hex+1,NULL,16);
+        return true;
+    }
+    return false;
+}
+
 int parse_map(Keymap *map, const char *text) {
-    Keymap next = {0};
+    Keymap next = {.font_size=16,.resize_step=24};
+    next.theme=rose_pine;
     int line = 0;
     while (*text) {
         line++;
         size_t n = strcspn(text,"\n");
-        char buf[256], mode[16], name[48], extra;
+        char buf[1100], mode[16], name[48], extra;
         if (n >= sizeof buf) return line;
         memcpy(buf,text,n);
         buf[n] = 0;
@@ -32,6 +62,40 @@ int parse_map(Keymap *map, const char *text) {
         if (*text) text++;
         char *p = buf+strspn(buf," \t\r");
         if (!*p || *p=='#') continue;
+        if (*p=='@') {
+            size_t keylen=strcspn(p," \t");
+            if (!p[keylen]) return line;
+            p[keylen]=0;
+            char *value=p+keylen+1;
+            value+=strspn(value," \t");
+            size_t len=strlen(value);
+            while (len && isspace((unsigned char)value[len-1])) value[--len]=0;
+            if (!len) return line;
+            if (!strcmp(p,"@theme")) {
+                if (!strcmp(value,"rose-pine")) next.theme=rose_pine;
+                else if (!strcmp(value,"classic")) next.theme=classic;
+                else return line;
+            } else if (!strcmp(p,"@color")) {
+                if (!set_color(&next.theme,value)) return line;
+            } else if (!strcmp(p,"@syntax")) {
+                if (!strcmp(value,"on")) next.theme.syntax=true;
+                else if (!strcmp(value,"off")) next.theme.syntax=false;
+                else return line;
+            } else if (!strcmp(p,"@font")) {
+                if (len>=sizeof next.font) return line;
+                memcpy(next.font,value,len+1);
+            } else {
+                char *end;
+                long number=strtol(value,&end,10);
+                if (*end) return line;
+                if (!strcmp(p,"@font_size") && number>=8 && number<=48)
+                    next.font_size=(int)number;
+                else if (!strcmp(p,"@resize_step") && number>=1 && number<=256)
+                    next.resize_step=(int)number;
+                else return line;
+            }
+            continue;
+        }
         if (next.count==256) return line;
         Binding *b = &next.entries[next.count];
         if (sscanf(p,"%15s %47s %47s %c",mode,b->key,name,&extra)!=3) return line;

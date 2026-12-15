@@ -46,14 +46,7 @@ static bool discard(App *a) {
 
 static void destroy_panel(Panel *p) {
     if (p->kind==PANEL_EXPLORER) clear_explorer(&p->explorer);
-    if (p->kind==PANEL_TERMINAL) {
-        Shell *s=p->terminal;
-        if (s->process) {
-            SDL_KillProcess(s->process,true);
-            SDL_DestroyProcess(s->process);
-        }
-        SDL_free(s);
-    }
+    if (p->kind==PANEL_TERMINAL) terminal_close(p->terminal);
     destroy_editor(&p->editor);
     SDL_free(p->path);
     *p=(Panel){0};
@@ -237,7 +230,8 @@ static bool reload_map(App *a) {
         error(a,"Place keys.map beside the executable.");
         return false;
     }
-    int line=parse_map(&a->map,source);
+    Keymap next;
+    int line=parse_map(&next,source);
     SDL_free(source);
     if (line) {
         char message[128];
@@ -245,6 +239,17 @@ static bool reload_map(App *a) {
         error(a,message);
         return false;
     }
+    if (!set_font(&a->view,next.font,next.font_size)) {
+        char message[1200];
+        SDL_snprintf(message,sizeof message,"Font could not be loaded: %s\n%s",next.font,SDL_GetError());
+        error(a,message);
+        if (a->view.font || !set_font(&a->view,"auto",16)) return false;
+        next.font[0]=0;
+        next.font_size=16;
+    }
+    a->map=next;
+    a->view.theme=next.theme;
+    a->view.sequence[0]=0;
     return true;
 }
 
@@ -298,10 +303,9 @@ static bool start_panel(Panel *p,Command cmd) {
         if (!browse(&p->explorer,NULL)) return false;
         p->kind=PANEL_EXPLORER;
     } else if (cmd==TERMINAL) {
-        p->terminal=SDL_calloc(1,sizeof(Shell));
+        p->terminal=terminal_open(80,24);
         if (!p->terminal) return false;
         p->kind=PANEL_TERMINAL;
-        terminal_open(p->terminal);
     } else if (!init_editor(&p->editor,"",0)) return false;
     return true;
 }
@@ -313,16 +317,31 @@ static bool poll_terminals(App *a) {
         for (int j=0;j<p->layout.count;j++) {
             Panel *item=&p->panels[j];
             if (item->kind!=PANEL_TERMINAL) continue;
-            Shell *s=item->terminal;
-            if (!s->process) continue;
-            size_t before=s->received;
-            shell_poll(s);
-            if (s->process) running=true;
-            if (i==a->ws.active && (!s->process || before!=s->received)) changed=true;
+            Terminal *term=item->terminal;
+            if (terminal_poll(term) && i==a->ws.active) changed=true;
+            if (term->pty) running=true;
         }
     }
     if (changed) draw(&a->view);
     return running;
+}
+
+static void copy_editor(Modal *m,Editor *e) {
+    size_t lo,hi;
+    selection(m,e,&lo,&hi);
+    if (m->mode!=VISUAL && m->mode!=LINES) {
+        lo=line_start(&e->doc,lo);
+        hi=line_end(&e->doc,hi);
+    }
+    char *text=SDL_strndup(e->doc.bytes+lo,hi-lo);
+    if (text) SDL_SetClipboardText(text);
+    SDL_free(text);
+}
+
+static void zoom(App *a,Command cmd) {
+    int size=cmd==ZOOM_RESET ? a->map.font_size : a->view.size+(cmd==ZOOM_IN ? 1 : -1);
+    size=SDL_clamp(size,8,48);
+    if (size!=a->view.size && !set_font(&a->view,a->map.font,size)) error(a,SDL_GetError());
 }
 
 static void dispatch(App *a, const char *name, bool printable) {
@@ -333,12 +352,35 @@ static void dispatch(App *a, const char *name, bool printable) {
     Shell *shell=&a->view.shell;
     Command cmd=lookup(&a->map,m->mode,name);
     Search *s=&a->view.search;
+    if (cmd>=ZOOM_IN && cmd<=ZOOM_RESET && !printable) {
+        zoom(a,cmd);
+        return;
+    }
+    if (cmd==PASTE && !printable) name="Ctrl+v";
     if (s->mode) {
         if (!printable && cmd==ESCAPE) {
             e->caret=s->origin;
             search_reset(s);
         } else if (!printable && !strcmp(name,"Return")) accept_search(a);
         else search_key(s,e,name,printable);
+        return;
+    }
+    if (!shell->editing && cmd==COPY_OS) {
+        if (old->kind==PANEL_EDITOR) copy_editor(m,e);
+        else if (old->kind==PANEL_TERMINAL) terminal_copy(old->terminal);
+        return;
+    }
+    if (old->kind==PANEL_TERMINAL && !shell->editing &&
+        (printable || cmd==NONE || cmd==PASTE || cmd<COMMAND_LINE ||
+         cmd==SAVE_FILE || cmd==SAVE_AS || cmd==OPEN_FILE ||
+         (cmd>=HALF_DOWN && cmd<=GREP_FILES))) {
+        Terminal *term=old->terminal;
+        if (!term->pty && !printable && !strcmp(name,"Return")) {
+            Terminal *next=terminal_open(term->cols,term->rows);
+            if (next) { terminal_close(term); old->terminal=next; }
+            else error(a,SDL_GetError());
+        } else if (cmd==PASTE && !printable) terminal_paste(term);
+        else terminal_input(term,name,printable);
         return;
     }
     if (m->seeking && printable) {
@@ -350,7 +392,6 @@ static void dispatch(App *a, const char *name, bool printable) {
         shell->editing=shell->visible=false;
         a->view.sequence[0]=0;
         if (old->kind==PANEL_EDITOR) execute(m,e,ESCAPE);
-        else if (old->kind==PANEL_TERMINAL) old->terminal->command[0]=0;
         return;
     }
     if (shell->editing) {
@@ -361,8 +402,7 @@ static void dispatch(App *a, const char *name, bool printable) {
     if (old->kind!=PANEL_EDITOR && (printable || cmd==NONE || cmd==PASTE ||
         cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==OPEN_FILE ||
         (cmd>=HALF_DOWN && cmd<=GREP_FILES))) {
-        if (old->kind==PANEL_TERMINAL) shell_input(old->terminal,name,printable);
-        else {
+        if (old->kind==PANEL_EXPLORER) {
             char *file=explorer_key(&old->explorer,name);
             if (file) {
                 load(a,file);
@@ -436,13 +476,18 @@ static void dispatch(App *a, const char *name, bool printable) {
         break;
     }
     case RELOAD: reload_map(a); break;
+    case ZOOM_IN: case ZOOM_OUT: case ZOOM_RESET: zoom(a,cmd); return;
+    case SWAP_LEFT: move_pane(t,LEFT); return;
+    case SWAP_RIGHT: move_pane(t,RIGHT); return;
+    case SWAP_UP: move_pane(t,UP); return;
+    case SWAP_DOWN: move_pane(t,DOWN); return;
     case HALF_DOWN: case HALF_UP:
         half_page(e,visible_rows(&a->view,t->boxes[t->focus]),cmd==HALF_DOWN);
         normalize(m,e);
         return;
     case SIZE_LEFT: case SIZE_RIGHT: case SIZE_UP: case SIZE_DOWN:
         resize_pane(t,cmd==SIZE_UP || cmd==SIZE_DOWN,
-                    (cmd==SIZE_LEFT || cmd==SIZE_UP) ? -24 : 24);
+                    (cmd==SIZE_LEFT || cmd==SIZE_UP) ? -a->map.resize_step : a->map.resize_step);
         return;
     case NEW_TAB: new_tab(a); return;
     case CLOSE_TAB: close_tab(a); return;
@@ -454,7 +499,7 @@ static void dispatch(App *a, const char *name, bool printable) {
             return;
         }
         if (!start_panel(&page(a)->panels[t->count],cmd)) {
-            error(a,"Could not open pane.");
+            error(a,SDL_GetError());
             return;
         }
         split(t,stacked);
@@ -478,6 +523,18 @@ static void dispatch(App *a, const char *name, bool printable) {
 static void key(App *a, SDL_KeyboardEvent k) {
     bool ctrl=(k.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
     bool alt=(k.mod & SDL_KMOD_ALT)!=0 && !ctrl;
+    if (ctrl && (k.key==SDLK_PLUS || k.key==SDLK_EQUALS || k.key==SDLK_KP_PLUS)) {
+        dispatch(a,"Ctrl+Plus",false);
+        return;
+    }
+    if (ctrl && (k.key==SDLK_MINUS || k.key==SDLK_KP_MINUS)) {
+        dispatch(a,"Ctrl+Minus",false);
+        return;
+    }
+    if (ctrl && (k.key==SDLK_0 || k.key==SDLK_KP_0)) {
+        dispatch(a,"Ctrl+0",false);
+        return;
+    }
     if (ctrl && k.repeat && k.key!=SDLK_D && k.key!=SDLK_U) return;
     const char *name=NULL;
     char letter[2]={0};
@@ -493,6 +550,8 @@ static void key(App *a, SDL_KeyboardEvent k) {
     case SDLK_BACKSPACE: name="Backspace"; break;
     case SDLK_RETURN: case SDLK_KP_ENTER: name="Return"; break;
     case SDLK_TAB: name="Tab"; break;
+    case SDLK_PAGEUP: name="PageUp"; break;
+    case SDLK_PAGEDOWN: name="PageDown"; break;
     case SDLK_F5: name="F5"; break;
     default:
         if (!ctrl && !alt) return; // Printable characters arrive through SDL text input.
@@ -515,10 +574,6 @@ int main(int argc, char **argv) {
     if (!SDL_Init(SDL_INIT_VIDEO) || !TTF_Init() ||
         !SDL_CreateWindowAndRenderer("ge",1000,680,SDL_WINDOW_RESIZABLE,&a.window,&a.view.renderer)) {
         error(&a,SDL_GetError());
-        return 1;
-    }
-    if (!open_font(&a.view)) {
-        error(&a,"Set GE_FONT to the path of a monospace TTF file.");
         return 1;
     }
     if (!init_page(page(&a))) return 1;
@@ -560,14 +615,29 @@ int main(int argc, char **argv) {
             }
         } else if (!a.pending) {
             switch (event.type) {
-            case SDL_EVENT_KEY_DOWN: key(&a,event.key); break;
+            case SDL_EVENT_KEY_DOWN:
+                a.view.moving=a.view.drop=0;
+                key(&a,event.key);
+                break;
             case SDL_EVENT_TEXT_INPUT:
                 if (!(SDL_GetModState() & SDL_KMOD_LALT)) dispatch(&a,event.text.text,true);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (search->mode || event.button.button!=SDL_BUTTON_LEFT) break;
-                if (event.button.y<BAR && a.view.tab_width>0) {
+                if (event.button.y<a.view.bar && a.view.tab_width>0) {
                     switch_tab(&a,(int)event.button.x/a.view.tab_width);
+                    break;
+                }
+                if (SDL_GetModState() & SDL_KMOD_LALT) {
+                    Tab *tab=&page(&a)->layout;
+                    int source=pane_at(tab,(int)event.button.x,(int)event.button.y);
+                    if (source>=0) {
+                        Panel *old=panel(&a);
+                        tab->focus=source;
+                        changed_focus(&a,old);
+                        a.view.moving=source+1;
+                        a.view.drop=0;
+                    }
                     break;
                 }
                 Panel *before=panel(&a);
@@ -576,10 +646,22 @@ int main(int argc, char **argv) {
                 if (panel(&a)->kind==PANEL_EDITOR) normalize(&a.view.modal,&panel(&a)->editor);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_WINDOW_FOCUS_LOST:
+                if (event.type==SDL_EVENT_MOUSE_BUTTON_UP && event.button.button!=SDL_BUTTON_LEFT) break;
+                if (a.view.moving && event.type==SDL_EVENT_MOUSE_BUTTON_UP) {
+                    Tab *tab=&page(&a)->layout;
+                    swap_panes(tab,a.view.moving-1,pane_at(tab,(int)event.button.x,(int)event.button.y));
+                }
+                a.view.moving=a.view.drop=0;
+                if (panel(&a)->kind==PANEL_TERMINAL) panel(&a)->terminal->dragging=false;
                 a.view.dragging = false;
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                if (!a.view.dragging) continue;
+                if (a.view.moving) {
+                    a.view.drop=1+pane_at(&page(&a)->layout,(int)event.motion.x,(int)event.motion.y);
+                    break;
+                }
+                if (!a.view.dragging && !(panel(&a)->kind==PANEL_TERMINAL &&
+                    panel(&a)->terminal->dragging)) continue;
                 pointer(&a.view,event.motion.x,event.motion.y,false);
                 break;
             case SDL_EVENT_WINDOW_EXPOSED: case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: break;
@@ -589,7 +671,7 @@ int main(int argc, char **argv) {
         draw(&a.view);
     }
     search_reset(&a.view.search);
-    if (a.view.shell.process) SDL_DestroyProcess(a.view.shell.process);
+    shell_destroy(&a.view.shell);
     for (int i=0; i<a.ws.count; i++) {
         destroy_page(&a.ws.pages[i]);
     }

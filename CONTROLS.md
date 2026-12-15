@@ -10,9 +10,28 @@
 
 The overlay leaves your layout alone. Type `:dir` on Windows or `:ls` on Unix and press Enter. ge runs one command in a fresh shell, shows the last eight lines and the exit code, then returns keyboard control to your editor. Hiding output leaves the process running. Type `:` again during execution to reveal it. Shell built-ins and available programs depend on your OS.
 
-The terminal pane runs cmd.exe on Windows or /bin/sh on Unix. Commands share a working directory and shell variables. Type a line and press Enter. Backspace edits the end, Ctrl+V pastes a line, and Escape or Ctrl+C clears the input. After exit, press Enter to restart. Closing a live terminal ends its shell. This first version uses pipes and a 16 KiB output tail. It supports line commands. Interactive full-screen apps, ANSI emulation, scrollback navigation and interrupt signals require more work.
+Terminal panes use Windows ConPTY or a Unix PTY with libvterm. Alt+G followed by t also opens a terminal from Normal mode. PowerShell is the Windows default. GE_SHELL selects a different shell. Enter restarts a shell after it exits.
+
+- Ctrl+R goes directly to the shell. PowerShell with PSReadLine and Bash normally use it for reverse history search. Type part of a command, then press Enter to run it. Ctrl+C cancels or interrupts in the terminal.
+- Up and Down navigate shell history. Left, Right, Home, End, Backspace, Tab and Escape also go to the terminal. The running shell or application decides their behaviour. Alt pane shortcuts and Ctrl+T remain editor shortcuts.
+- Drag across visible terminal text and press Ctrl+Shift+C to copy. Ctrl+Shift+V pastes. In editor panes these use the Visual selection or, for copy without a selection, the current line. Vim y and p still use the internal register.
+- The terminal grid resizes with the pane and supports ANSI colours and alternate-screen applications. Only the current screen is selectable. Scrollback navigation, mouse reporting and complete terminal key coverage are still pending. Closing a pane ends its shell.
 
 The explorer starts in ge's working directory. Use j/k or arrows to select, l or Enter to open, h or Backspace for the parent and r to refresh. Directories appear first with a trailing slash. Opening a file converts the explorer to an independent editor and keeps your original pane intact.
+
+## Fonts and zoom
+
+Edit the settings at the top of keys.map and press F5. Paths may be absolute or relative to ge.exe. Use an unquoted monospace font path, even with spaces. For example:
+
+```text
+@font C:/Windows/Fonts/consola.ttf
+@font_size 18
+@resize_step 24
+```
+
+Use `@font auto` for GE_FONT and platform fallbacks. Font size accepts 8–48. The resize step accepts 1–256 pixels. Invalid settings leave the current font and bindings in place during reload.
+
+Ctrl++ or Ctrl+= increases the size and Ctrl+- reduces it. Ctrl+0 restores the configured size. The numeric keypad also works. Zoom applies to all panes for the current session. F5 reloads the configured size.
 
 ## Layout
 
@@ -20,8 +39,10 @@ The explorer starts in ge's working directory. Use j/k or arrows to select, l or
 |---|---|
 | Alt+V / Alt+S | Split right / below into a new blank editor |
 | Alt+H / J / K / L | Focus left / down / up / right |
-| Alt+Shift+H / L | Narrow / widen the active pane by 24 pixels |
-| Alt+Shift+K / J | Shorten / lengthen the active pane by 24 pixels |
+| Alt+Left / Right / Up / Down | Swap with the adjacent pane, keeping focus on the moved pane |
+| Left Alt + mouse drag | Drop a pane on another pane to swap them |
+| Alt+Shift+H / L | Narrow / widen by the configured step |
+| Alt+Shift+K / J | Shorten / lengthen by the configured step |
 | Ctrl+Tab | Cycle panes |
 | Alt+Q | Close this pane. Closing the only pane closes its tab |
 | Ctrl+T / Ctrl+Shift+W | New tab / close tab |

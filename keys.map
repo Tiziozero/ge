@@ -1,3 +1,37 @@
+# Settings. Use an unquoted monospace font path or auto.
+# Example: @font C:/Windows/Fonts/consola.ttf
+@font CascadiaMono.ttf
+@font_size 16
+@resize_step 24
+
+@theme rose-pine
+@syntax on
+
+@color base      #191724
+@color surface   #1f1d2e
+@color overlay   #26233a
+@color muted     #6e6a86
+@color subtle    #908caa
+@color text      #e0def4
+@color love      #eb6f92
+@color gold      #f6c177
+@color rose      #ebbcba
+@color pine      #31748f
+@color foam      #9ccfd8
+@color iris      #c4a7e7
+
+@color line      #21202e
+@color selection #403d52
+@color divider   #524f67
+
+all Ctrl+Plus zoom_in
+all Ctrl+Minus zoom_out
+all Ctrl+0 zoom_reset
+all Alt+Left swap_left
+all Alt+Right swap_right
+all Alt+Up swap_up
+all Alt+Down swap_down
+
 # mode   key   action
 all Escape normal
 all Left left
@@ -10,6 +44,8 @@ all Ctrl+o open
 all Ctrl+s save
 all Ctrl+Shift+s save_as
 all Ctrl+v paste
+all Ctrl+Shift+v paste
+all Ctrl+Shift+c copy_os
 all Ctrl+Backslash split_right
 all Ctrl+Shift+Backslash split_down
 all Ctrl+Tab cycle
@@ -19,6 +55,7 @@ all Alt+s split_down
 all Alt+q close_view
 all Alt+e explorer
 all Alt+t terminal
+normal Alt+g,t terminal
 all Alt+Shift+h size_left
 all Alt+Shift+l size_right
 all Alt+Shift+k size_up

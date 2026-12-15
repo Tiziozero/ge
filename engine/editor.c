@@ -158,6 +158,31 @@ void close_pane(Tab *t) {
     t->focus=sibling==t->count ? removed : sibling;
 }
 
+static int min_span(const Tab *t,int id,bool vertical) {
+    if (id<MAX_PANES) return vertical ? 58 : 74;
+    const Branch *b=&t->branches[id-MAX_PANES];
+    int a=min_span(t,b->first,vertical);
+    int c=min_span(t,b->second,vertical);
+    if (vertical==b->stacked) return a+c+1;
+    return a>c ? a : c;
+}
+
+static int split_at(const Tab *t,const Branch *b,int span,int wanted) {
+    if (span<=0) return 0;
+    int low=min_span(t,b->first,b->stacked);
+    int high=min_span(t,b->second,b->stacked);
+    if (span<low+high) return span*low/(low+high);
+    if (wanted<low) return low;
+    if (wanted>span-high) return span-high;
+    return wanted;
+}
+
+void drag_divider(Tab *t,int index,int position) {
+    Branch *b=&t->branches[index];
+    int span=(b->stacked ? b->area.h : b->area.w)-1;
+    if (span>0) b->ratio=(float)split_at(t,b,span,position)/span;
+}
+
 static void place(Tab *t, int id, Rect area) {
     if (id<MAX_PANES) {
         t->boxes[id]=area;
@@ -165,15 +190,17 @@ static void place(Tab *t, int id, Rect area) {
     }
     Branch *b=&t->branches[id-MAX_PANES];
     b->area=b->divider=area;
+    int span=(b->stacked ? area.h : area.w)-1;
+    int offset=split_at(t,b,span,(int)(span*b->ratio+0.5f));
     Rect first=area, second=area;
     if (b->stacked) {
-        first.h=(int)((area.h-1)*b->ratio);
+        first.h=offset;
         b->divider.y+=first.h;
         b->divider.h=1;
         second.y+=first.h+1;
         second.h-=first.h+1;
     } else {
-        first.w=(int)((area.w-1)*b->ratio);
+        first.w=offset;
         b->divider.x+=first.w;
         b->divider.w=1;
         second.x+=first.w+1;
@@ -348,15 +375,37 @@ void resize_pane(Tab *t, bool vertical, int pixels) {
         while (t->branches[parent].first!=node && t->branches[parent].second!=node) parent++;
         Branch *b=&t->branches[parent];
         if (b->stacked==vertical) {
-            int span=(vertical ? b->area.h : b->area.w)-1;
-            int minimum=vertical ? 58 : 74;
-            if (span<2*minimum) return;
-            int size=(int)(b->ratio*span)+(b->first==node ? pixels : -pixels);
-            if (size<minimum) size=minimum;
-            if (size>span-minimum) size=span-minimum;
-            b->ratio=(float)size/span;
+            int offset=vertical ? b->divider.y-b->area.y : b->divider.x-b->area.x;
+            drag_divider(t,parent,offset+(b->first==node ? pixels : -pixels));
             return;
         }
         node=MAX_PANES+parent;
     }
+}
+
+int pane_at(const Tab *tab,int x,int y) {
+    for (int i=0;i<tab->count;i++) {
+        Rect r=tab->boxes[i];
+        if (x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h) return i;
+    }
+    return -1;
+}
+
+// Exchange the leaves so focus, registers and live processes stay with their panels.
+void swap_panes(Tab *tab,int first,int second) {
+    if (first==second || first<0 || second<0 || first>=tab->count || second>=tab->count) return;
+    int *a=parent_slot(tab,first);
+    int *b=parent_slot(tab,second);
+    *a=second;
+    *b=first;
+    Rect old=tab->boxes[first];
+    tab->boxes[first]=tab->boxes[second];
+    tab->boxes[second]=old;
+}
+
+void move_pane(Tab *tab,Action direction) {
+    int first=tab->focus;
+    focus_direction(tab,direction);
+    swap_panes(tab,first,tab->focus);
+    tab->focus=first;
 }

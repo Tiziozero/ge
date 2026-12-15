@@ -12,7 +12,8 @@ typedef enum {
     COMMAND_LINE, OPEN_FILE, SAVE_FILE, SAVE_AS, PASTE, SPLIT_RIGHT, SPLIT_DOWN, CYCLE, CLOSE_VIEW,
     FOCUS_LEFT, FOCUS_RIGHT, FOCUS_UP, FOCUS_DOWN, NEW_TAB, CLOSE_TAB,
     TAB_1, TAB_2, TAB_3, TAB_4, TAB_5, TAB_6, TAB_7, TAB_8, TAB_9,
-    EXPLORER, TERMINAL, SIZE_LEFT, SIZE_RIGHT, SIZE_UP, SIZE_DOWN, HALF_DOWN, HALF_UP, FIND_TEXT, FIND_NEXT, FIND_PREV, FIND_FILE, GREP_FILES, RELOAD
+    EXPLORER, TERMINAL, SIZE_LEFT, SIZE_RIGHT, SIZE_UP, SIZE_DOWN, HALF_DOWN, HALF_UP, FIND_TEXT, FIND_NEXT, FIND_PREV, FIND_FILE, GREP_FILES, COPY_OS,
+    ZOOM_IN, ZOOM_OUT, ZOOM_RESET, SWAP_LEFT, SWAP_RIGHT, SWAP_UP, SWAP_DOWN, RELOAD
 } Command;
 
 typedef struct {
@@ -23,8 +24,20 @@ typedef struct {
     unsigned count, prefix;
 } Modal;
 
+typedef enum {
+    THEME_BASE, THEME_SURFACE, THEME_OVERLAY, THEME_MUTED, THEME_SUBTLE,
+    THEME_TEXT, THEME_LOVE, THEME_GOLD, THEME_ROSE, THEME_PINE, THEME_FOAM,
+    THEME_IRIS, THEME_LINE, THEME_SELECTION, THEME_DIVIDER, THEME_COUNT
+} ThemeRole;
+typedef struct { unsigned colors[THEME_COUNT]; bool syntax, terminal_palette; } Theme;
+
 typedef struct { Mode mode; char key[48]; Command command; } Binding;
-typedef struct { Binding entries[256]; int count; } Keymap;
+typedef struct {
+    Binding entries[256];
+    int count, font_size, resize_step;
+    char font[1024];
+    Theme theme;
+} Keymap;
 
 int parse_map(Keymap *map, const char *text);
 Command lookup(const Keymap *map, Mode mode, const char *key);

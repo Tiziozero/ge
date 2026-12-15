@@ -61,3 +61,7 @@ void destroy_editor(Editor *e);
 void history_step(Editor *e, bool redo, bool alternate);
 bool find_match(Editor *e, const char *query, bool reverse, bool inclusive);
 void resize_pane(Tab *t, bool vertical, int pixels);
+int pane_at(const Tab *tab, int x, int y);
+void swap_panes(Tab *tab, int first, int second);
+void move_pane(Tab *tab, Action direction);
+void drag_divider(Tab *tab, int index, int position);

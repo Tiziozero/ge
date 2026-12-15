@@ -10,7 +10,7 @@ for %%D in (SDL3 SDL3_ttf) do (
     call :imports %%D
     if errorlevel 1 exit /b 1
 )
-clang -std=c11 -Wall -Wextra -g -Iinclude engine\editor.c engine\modal.c frontend\main.c frontend\view.c frontend\shell.c frontend\search.c frontend\explorer.c build\SDL3.lib build\SDL3_ttf.lib -Xlinker /SUBSYSTEM:WINDOWS -o ge.exe
+clang -std=c11 -Wall -Wextra -g -Iinclude -Ivendor\vterm\include engine\editor.c engine\modal.c frontend\main.c frontend\view.c frontend\shell.c frontend\search.c frontend\explorer.c frontend\terminal.c frontend\pty_backend.c vendor\vterm\src\encoding.c vendor\vterm\src\keyboard.c vendor\vterm\src\mouse.c vendor\vterm\src\parser.c vendor\vterm\src\pen.c vendor\vterm\src\screen.c vendor\vterm\src\state.c vendor\vterm\src\unicode.c vendor\vterm\src\vterm.c build\SDL3.lib build\SDL3_ttf.lib -Xlinker /SUBSYSTEM:WINDOWS -o ge.exe
 exit /b %errorlevel%
 
 :imports

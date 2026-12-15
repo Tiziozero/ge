@@ -4,7 +4,7 @@ See [CONTROLS.md](CONTROLS.md) for the pane, overlay, motion and sequence guide.
 
 ## Windows with Clang x64
 
-Back up any customised keys.map and merge the new bindings in the supplied file. Keep your existing include/SDL3 and include/SDL3_ttf directories and working x64 DLLs. Copy engine/, frontend/, keys.map and build.bat into the project. If you customised the previous build script, include frontend\explorer.c alongside frontend\search.c and frontend\shell.c in the clang command. From PowerShell run
+Back up any customised keys.map and merge the new bindings in the supplied file. Keep your existing include/SDL3 and include/SDL3_ttf directories and working x64 DLLs. Copy engine/, frontend/, vendor/, keys.map and build.bat into the project. The batch file compiles the bundled MIT-licensed libvterm 0.3.3 sources directly. Keep vendor/vterm/LICENSE with redistributions. ConPTY requires Windows 10 version 1809 or newer and a matching or newer Windows SDK. From PowerShell run
 
     .\build.bat
     .\ge.exe main.gala
@@ -13,10 +13,20 @@ You can also double-click ge.exe. Keep keys.map next to ge.exe. The batch script
 
 On Linux with SDL3 and SDL3_ttf development packages installed, from this directory run
 
-    cc -std=c11 engine/*.c frontend/*.c -lSDL3_ttf -lSDL3 -o ge
+    cc -std=c11 -Ivendor/vterm/include engine/*.c frontend/*.c vendor/vterm/src/*.c -lSDL3_ttf -lSDL3 -lutil -o ge
     ./ge main.gala
 
-GE_FONT overrides the default monospace font. Use a full path. The optional CMake build copies the mapping file on build. Edit the source copy too if you want to keep customisations across CMake rebuilds.
+With @font auto, GE_FONT overrides the default monospace font. Use a full path. The optional CMake build copies the mapping file on build. Edit the source copy too if you want to keep customisations across CMake rebuilds.
+
+## Interactive terminals
+
+Open a pane with Alt+T, g then t, or Alt+G followed by t in Normal mode. The Windows backend attaches PowerShell directly to ConPTY. For PowerShell 7, set $env:GE_SHELL = 'pwsh.exe -NoLogo' before launching ge. A custom Windows command line may include arguments. Quote executable paths containing spaces. On Linux and macOS GE_SHELL takes an executable path, falling back to SHELL and then Bash or sh.
+
+Ctrl+Shift+C copies the Visual selection or the current editor line. In a terminal, drag across visible cells and use Ctrl+Shift+C. Ctrl+Shift+V pastes from the OS clipboard. Ctrl+V remains an alias. See CONTROLS.md for terminal key routing and limitations.
+
+## Fonts and pane movement
+
+The first lines in keys.map configure @font, @font_size and @resize_step. Press F5 to reload. Ctrl++ and Ctrl+- zoom, and Ctrl+0 resets. Alt+Arrow or left Alt+drag swaps panes within the active tab. See CONTROLS.md for examples.
 
 ## Mapping
 
@@ -69,6 +79,6 @@ Backspace edits the prompt. Ctrl+V pastes the first clipboard line. Escape cance
 
 ## Scope
 
-Up to nine tabs each support up to sixteen independent panes, subject to available space. The layout indexes panel slots. Each slot holds an editor, explorer or line-based terminal. Switching tabs returns to Normal. The engine owns editing, motion, selection and mapping logic. The SDL frontend supplies key tokens, file dialogs, clipboard and drawing.
+Up to nine tabs each support up to sixteen independent panes, subject to available space. The layout indexes panel slots. Each slot holds an editor, explorer or PTY-backed terminal. Switching tabs returns to Normal. The engine owns editing, motion, selection and mapping logic. The SDL frontend supplies key tokens, file dialogs, clipboard and drawing.
 
 This is a Vim-style subset. Text objects and full Vim compatibility are outside this version. Use a scratch file for experiments. UTF-8 movement works by code point with one display cell per code point and four-column tab stops. Saving replaces the destination, can break links and does not detect external changes.
