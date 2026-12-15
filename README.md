@@ -1,0 +1,74 @@
+# ge • modal editor
+
+See [CONTROLS.md](CONTROLS.md) for the pane, overlay, motion and sequence guide.
+
+## Windows with Clang x64
+
+Back up any customised keys.map and merge the new bindings in the supplied file. Keep your existing include/SDL3 and include/SDL3_ttf directories and working x64 DLLs. Copy engine/, frontend/, keys.map and build.bat into the project. If you customised the previous build script, include frontend\explorer.c alongside frontend\search.c and frontend\shell.c in the clang command. From PowerShell run
+
+    .\build.bat
+    .\ge.exe main.gala
+
+You can also double-click ge.exe. Keep keys.map next to ge.exe. The batch script needs clang, Windows SDK/CRT and LLVM or Visual Studio tools for creating import libraries.
+
+On Linux with SDL3 and SDL3_ttf development packages installed, from this directory run
+
+    cc -std=c11 engine/*.c frontend/*.c -lSDL3_ttf -lSDL3 -o ge
+    ./ge main.gala
+
+GE_FONT overrides the default monospace font. Use a full path. The optional CMake build copies the mapping file on build. Edit the source copy too if you want to keep customisations across CMake rebuilds.
+
+## Mapping
+
+Each non-comment line contains a mode, one case-sensitive key and one named action. Use normal, insert, visual or all. Visual and Visual Line share mappings. More specific modes override all. Lines starting with # are comments. Up to 256 bindings. The shipped keys.map lists the action names. For example, to add a second delete key and a save shortcut, append
+
+    normal q cut
+    normal z save
+
+Press F5 to reload. Duplicate keys in a mode, unknown actions or malformed lines cancel the reload. Keep a reload key and a way back to Normal. To move an action to a different key, edit its existing line. Doubled operators follow the action, so remapping delete to q gives qq for a line. Operators combine with mapped movements. The file maps individual tokens or comma-separated sequences to built-in actions.
+
+Printable keys use SDL text input. Special tokens include Escape, Left, Right, Up, Down, Home, End, Delete, Backspace, Return, Tab and F5. Ctrl+letter uses a lowercase letter. Use Ctrl+Shift+s for Save As. Command works as Ctrl on macOS. Unbound text is typed directly in Insert. Counts are parsed by the engine in Normal and Visual. Escape and Ctrl+C clear pending input and return to Normal. Use g,e for g followed by e. Alt+letter and Alt+digit are also available.
+
+## Default controls
+
+- Start in Normal. Press i to type and Escape to return. I inserts before the first nonblank. a appends after the cursor and A appends at line end.
+- h j k l move left, down, up and right. w and b move by word. 0 and $ go to line boundaries.
+- x deletes at the cursor, X deletes backwards. s substitutes and S changes the line.
+- d and c wait for a movement. Try dw, cw, d$, 2dd or 2d2w. dd deletes a line and cc changes one. D and C act to the end of the line.
+- v starts character selection and V selects whole lines. Move to extend and press d or x to delete, c or s to replace. Uppercase X, D, C and S act on whole selected lines. Repeat v or V to leave its mode.
+- Ctrl+O opens, Ctrl+S saves, Ctrl+Shift+S saves as, Ctrl+V pastes.
+## Tabs and panes
+
+- Ctrl+T creates a blank tab. Use Ctrl+O there to open another file. Click a tab or use Alt+1 through Alt+9 to select it. Each tab owns a layout and an active pane. Each editor pane has its own document, search query, cursor and undo tree. Splits start blank. Ctrl+O, Ctrl+P and Ctrl+G open files in the focused pane. The yank register is shared.
+- Alt+V splits right, Alt+S splits below and Alt+Q closes the focused pane. Alt+E opens an explorer. Alt+T opens a persistent shell.
+- Alt+h/j/k/l focuses the adjacent pane left/down/up/right. Ctrl+Tab cycles panes. Ctrl+Backslash and Ctrl+Shift+Backslash remain split shortcuts. Drag a divider to resize.
+- Ctrl+Shift+W closes the current tab. Closing its only pane also closes the tab. Closing the last tab leaves an empty editor. Discard confirmation protects unsaved changes.
+- Ctrl+D and Ctrl+U move the cursor and viewport down and up by half of the focused pane's visible rows. Visual mode extends the selection.
+- Ctrl+C or Escape cancels a shell prompt or dismisses output. A launched process continues running when hidden.
+
+## Search
+
+- Ctrl+F previews literal, case-sensitive matches in the active buffer. Type a query and press Enter. Normal n repeats forward, ? or N backward. Search wraps. Each pane remembers its last accepted query.
+- Ctrl+P filters relative file paths by case-insensitive substring. Ctrl+G searches file contents by case-sensitive literal text. Both start at the working directory that ge inherited when launched. Grep searches saved files and lists the first hit on each matching line.
+- Up/Down or Ctrl+K/J moves between matches or results. Enter opens the selected file or jumps to the matching line. Escape or Ctrl+C cancels. Ctrl+V pastes a single line into the query.
+- Directory searches return up to 256 results. Narrow the query to see other matches. The scanner skips links, .git, node_modules and paths deeper than 48 directories. Grep skips unreadable files, files containing NUL and files over 8 MiB.
+
+## Register and history
+
+- o opens below and O above. Escape ends the Insert session.
+- yy or Y copies a line, yw copies to the next word, and Visual y copies the selection. Counts work with yanks and puts. The internal register also receives deletions and changes. Ctrl+V still uses the system clipboard.
+- p puts after the cursor, P before. Linewise puts go below or above. Visual p replaces the selection.
+- u undoes one change. Ctrl+R redoes the preferred branch. Ctrl+Shift+R at a fork rotates to the next branch and redoes its first step. For example, type iOLD then Escape, u, iNEW, Escape, u, Ctrl+Shift+R to recover OLD.
+- History is kept in memory for the open document. A save marks the current node and starts a fresh undo group. Opening another file clears history and preserves the register.
+
+## One-shot shell overlay
+
+Press : in Normal mode, type a command, then Return. For example use :dir on Windows or :ls on Linux. Commands use cmd.exe on Windows and /bin/sh on Unix. They inherit the editor process working directory and environment. Each command runs in a fresh shell without interactive input. These are shell commands, including any file operations they perform. There are no built-in Ex commands.
+
+Backspace edits the prompt. Ctrl+V pastes the first clipboard line. Escape cancels before execution or hides output while a running process continues. Press : during execution to show it again. The bottom overlay shows the last eight output lines, clipped to window width, and exit status. One command can run at a time.
+
+## Scope
+
+Up to nine tabs each support up to sixteen independent panes, subject to available space. The layout indexes panel slots. Each slot holds an editor, explorer or line-based terminal. Switching tabs returns to Normal. The engine owns editing, motion, selection and mapping logic. The SDL frontend supplies key tokens, file dialogs, clipboard and drawing.
+
+This is a Vim-style subset. Text objects and full Vim compatibility are outside this version. Use a scratch file for experiments. UTF-8 movement works by code point with one display cell per code point and four-column tab stops. Saving replaces the destination, can break links and does not detect external changes.

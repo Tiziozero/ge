@@ -1,0 +1,362 @@
+#include "editor.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+bool init_editor(Editor *e, const char *bytes, size_t length) {
+    *e = (Editor){0};
+    Document *d = &e->doc;
+    if (length == SIZE_MAX || memchr(bytes, 0, length)) return false;
+    d->capacity = length + 1;
+    d->bytes = malloc(d->capacity);
+    if (!d->bytes) return false;
+    memcpy(d->bytes, bytes, length);
+    d->bytes[length] = 0;
+    d->length = length;
+    d->crlf = strstr(d->bytes, "\r\n") != NULL;
+    return true;
+}
+
+Pane *focused(Editor *e) {
+    return &e->caret;
+}
+
+static bool continuation(char c) { return (c & 0xc0) == 0x80; }
+
+size_t next_char(const Document *d, size_t pos) {
+    if (pos == d->length) return pos;
+    if (d->bytes[pos] == '\r' && d->bytes[pos+1] == '\n') return pos+2;
+    do { pos++; } while (pos < d->length && continuation(d->bytes[pos]));
+    return pos;
+}
+
+size_t previous(const Document *d, size_t pos) {
+    if (!pos) return 0;
+    do { pos--; } while (pos && continuation(d->bytes[pos]));
+    if (pos && d->bytes[pos] == '\n' && d->bytes[pos-1] == '\r') pos--;
+    return pos;
+}
+
+size_t line_start(const Document *d, size_t pos) {
+    while (pos && d->bytes[pos-1] != '\n') pos--;
+    return pos;
+}
+
+size_t line_end(const Document *d, size_t pos) {
+    while (pos < d->length && d->bytes[pos] != '\n') pos++;
+    if (pos < d->length && pos && d->bytes[pos-1] == '\r') pos--;
+    return pos;
+}
+
+size_t column(const Document *d, size_t pos) {
+    size_t col = 0;
+    for (size_t i = line_start(d,pos); i < pos; i = next_char(d,i))
+        col += d->bytes[i] == '\t' ? 4 - col%4 : 1;
+    return col;
+}
+
+size_t at_column(const Document *d, size_t start, size_t col) {
+    size_t end = line_end(d,start), x = 0;
+    while (start < end && x < col) {
+        x += d->bytes[start] == '\t' ? 4 - x%4 : 1;
+        if (x > col) break;
+        start = next_char(d,start);
+    }
+    return start;
+}
+
+static bool apply(Editor *e, size_t first, size_t last, const char *text) {
+    Document *d = &e->doc;
+    size_t n = strlen(text);
+    if (first == last && !n) return true;
+    if (n >= SIZE_MAX - d->length) return false;
+    size_t length = d->length - (last-first) + n;
+    if (length >= d->capacity) {
+        size_t capacity = length < SIZE_MAX/2 ? 2*length+1 : length+1;
+        char *grown = realloc(d->bytes, capacity);
+        if (!grown) return false;
+        d->bytes = grown;
+        d->capacity = capacity;
+    }
+    memmove(d->bytes+first+n, d->bytes+last, d->length-last+1);
+    memcpy(d->bytes+first, text, n);
+    d->length = length;
+    d->dirty = true;
+    Pane *p=focused(e);
+    if (p->cursor > last) p->cursor = p->cursor - (last-first) + n;
+    else if (p->cursor >= first) p->cursor = first+n;
+    if (p->top > last) p->top = p->top - (last-first) + n;
+    else if (p->top >= first) p->top = line_start(d,first);
+    return true;
+}
+
+bool insert(Editor *e, const char *text) {
+    size_t pos = focused(e)->cursor;
+    return replace(e,pos,pos,text);
+}
+
+void action(Editor *e, Action key) {
+    Pane *p = focused(e);
+    Document *d = &e->doc;
+    size_t pos = p->cursor, start, end;
+    switch (key) {
+    case LEFT: p->cursor = previous(d,pos); break;
+    case RIGHT: p->cursor = next_char(d,pos); break;
+    case HOME: p->cursor = line_start(d,pos); break;
+    case END: p->cursor = line_end(d,pos); break;
+    case UP:
+        start = line_start(d,pos);
+        if (start) p->cursor = at_column(d,line_start(d,start-1),column(d,pos));
+        break;
+    case DOWN:
+        end = line_end(d,pos);
+        if (end < d->length) p->cursor = at_column(d,next_char(d,end),column(d,pos));
+        break;
+    case BACKSPACE: replace(e,previous(d,pos),pos,""); break;
+    case DELETE_NEXT: replace(e,pos,next_char(d,pos),""); break;
+    }
+}
+
+// Leaves index panes. Internal nodes start at MAX_PANES.
+static int *parent_slot(Tab *t, int node) {
+    if (t->root==node) return &t->root;
+    for (int i=0; i<t->count-1; i++) {
+        if (t->branches[i].first==node) return &t->branches[i].first;
+        if (t->branches[i].second==node) return &t->branches[i].second;
+    }
+    return NULL;
+}
+
+bool split(Tab *t, bool stacked) {
+    if (t->count==MAX_PANES) return false;
+    int index=t->count-1;
+    *parent_slot(t,t->focus)=MAX_PANES+index;
+    t->branches[index]=(Branch){.first=t->focus,.second=t->count,.stacked=stacked,.ratio=0.5f};
+    t->focus=t->count++;
+    return true;
+}
+
+void close_pane(Tab *t) {
+    if (t->count<2) return;
+    int removed=t->focus;
+    int parent=0;
+    while (t->branches[parent].first!=removed && t->branches[parent].second!=removed) parent++;
+    Branch b=t->branches[parent];
+    int sibling=b.first==removed ? b.second : b.first;
+    *parent_slot(t,MAX_PANES+parent)=sibling;
+    while (sibling>=MAX_PANES) sibling=t->branches[sibling-MAX_PANES].first;
+    t->branches[parent]=(Branch){.first=-1,.second=-1};
+    int last=t->count-2;
+    if (parent!=last) {
+        *parent_slot(t,MAX_PANES+last)=MAX_PANES+parent;
+        t->branches[parent]=t->branches[last];
+    }
+    t->count--;
+    if (removed!=t->count) {
+        *parent_slot(t,t->count)=removed;
+    }
+    t->focus=sibling==t->count ? removed : sibling;
+}
+
+static void place(Tab *t, int id, Rect area) {
+    if (id<MAX_PANES) {
+        t->boxes[id]=area;
+        return;
+    }
+    Branch *b=&t->branches[id-MAX_PANES];
+    b->area=b->divider=area;
+    Rect first=area, second=area;
+    if (b->stacked) {
+        first.h=(int)((area.h-1)*b->ratio);
+        b->divider.y+=first.h;
+        b->divider.h=1;
+        second.y+=first.h+1;
+        second.h-=first.h+1;
+    } else {
+        first.w=(int)((area.w-1)*b->ratio);
+        b->divider.x+=first.w;
+        b->divider.w=1;
+        second.x+=first.w+1;
+        second.w-=first.w+1;
+    }
+    place(t,b->first,first);
+    place(t,b->second,second);
+}
+
+void layout(Tab *t, Rect area) {
+    place(t,t->root,area);
+}
+
+void focus_direction(Tab *t, Action dir) {
+    Rect a=t->boxes[t->focus];
+    int best=-1, distance=0;
+    for (int i=0; i<t->count; i++) {
+        Rect b=t->boxes[i];
+        bool horizontal=dir==LEFT || dir==RIGHT;
+        if (dir==LEFT && b.x+b.w+1!=a.x) continue;
+        if (dir==RIGHT && a.x+a.w+1!=b.x) continue;
+        if (dir==UP && b.y+b.h+1!=a.y) continue;
+        if (dir==DOWN && a.y+a.h+1!=b.y) continue;
+        int x=horizontal ? a.y : a.x, y=horizontal ? b.y : b.x;
+        int w=horizontal ? a.h : a.w, h=horizontal ? b.h : b.w;
+        if (x+w<=y || y+h<=x) continue;
+        int delta=abs((2*x+w)-(2*y+h));
+        if (best<0 || delta<distance) { best=i; distance=delta; }
+    }
+    if (best>=0) t->focus=best;
+}
+
+static size_t shift_lines(Document *d, size_t pos, int amount) {
+    while (amount<0 && pos) { pos=line_start(d,pos-1); amount++; }
+    while (amount>0) {
+        size_t end=line_end(d,pos);
+        if (end==d->length) break;
+        pos=next_char(d,end);
+        amount--;
+    }
+    return pos;
+}
+
+void half_page(Editor *e, int rows, bool down) {
+    Pane *p=focused(e);
+    Document *d=&e->doc;
+    int step=rows>1 ? rows/2 : 1;
+    if (!down) step=-step;
+    size_t target=shift_lines(d,line_start(d,p->cursor),step);
+    p->cursor=at_column(d,target,column(d,p->cursor));
+    p->top=shift_lines(d,p->top,step);
+}
+
+void reveal_cursor(const Document *d, Pane *p, int rows, size_t cols) {
+    size_t col = column(d,p->cursor);
+    if (col < p->left) p->left = col;
+    if (col >= p->left+cols) p->left = col-cols+1;
+    size_t line = line_start(d,p->cursor);
+    if (line < p->top) p->top = line;
+    size_t earliest = line;
+    for (int i=1; i<rows && earliest>p->top; i++)
+        earliest = line_start(d,earliest-1);
+    if (earliest > p->top) p->top = earliest;
+}
+
+// Each edit stores just its changed bytes. An Insert session shares one group.
+struct Edit {
+    Edit *parent, *child, *sibling, *allocated;
+    size_t offset, removed, added, cursor;
+    bool joined;
+    char bytes[];
+};
+
+void destroy_editor(Editor *e) {
+    while (e->allocated) {
+        Edit *edit=e->allocated;
+        e->allocated=edit->allocated;
+        free(edit);
+    }
+    free(e->reg);
+    free(e->doc.bytes);
+    *e=(Editor){0};
+}
+
+bool replace(Editor *e, size_t first, size_t last, const char *text) {
+    size_t removed=last-first, added=strlen(text);
+    if (!removed && !added) return true;
+    if (removed>SIZE_MAX-sizeof(Edit)-2 || added>SIZE_MAX-sizeof(Edit)-2-removed) return false;
+    Edit *edit=malloc(sizeof(Edit)+removed+added+2);
+    if (!edit) return false;
+    edit->parent=e->current;
+    edit->child=NULL;
+    edit->joined=e->joining && e->current;
+    edit->offset=first;
+    edit->cursor=focused(e)->cursor;
+    edit->removed=removed;
+    edit->added=added;
+    memcpy(edit->bytes,e->doc.bytes+first,removed);
+    edit->bytes[removed]=0;
+    memcpy(edit->bytes+removed+1,text,added+1);
+    if (!apply(e,first,last,text)) {
+        free(edit);
+        return false;
+    }
+    Edit **children=e->current ? &e->current->child : &e->roots;
+    edit->sibling=*children;
+    *children=edit;
+    edit->allocated=e->allocated;
+    e->allocated=e->current=edit;
+    e->joining=true;
+    return true;
+}
+
+void history_step(Editor *e, bool redo, bool alternate) {
+    Edit **children=e->current ? &e->current->child : &e->roots;
+    Edit *edit=redo ? *children : e->current;
+    if (!edit) return;
+    if (alternate && redo && edit->sibling) {
+        // Rotate siblings so the chosen branch becomes the default.
+        Edit *tail=edit;
+        while (tail->sibling) tail=tail->sibling;
+        *children=edit->sibling;
+        tail->sibling=edit;
+        edit->sibling=NULL;
+        edit=*children;
+    }
+    // The buffer never shrinks, so replay needs no allocation.
+    do {
+        size_t pos=edit->offset;
+        if (redo) {
+            apply(e,pos,pos+edit->removed,edit->bytes+edit->removed+1);
+            focused(e)->cursor=pos+edit->added;
+            e->current=edit;
+            edit=edit->child;
+            if (!edit || !edit->joined) break;
+        } else {
+            apply(e,pos,pos+edit->added,edit->bytes);
+            focused(e)->cursor=edit->cursor;
+            e->current=edit->parent;
+            if (!edit->joined) break;
+            edit=edit->parent;
+        }
+    } while (edit);
+    e->joining=false;
+    e->doc.dirty=e->current!=e->saved;
+}
+
+bool find_match(Editor *e, const char *query, bool reverse, bool inclusive) {
+    size_t len=strlen(query);
+    Document *d=&e->doc;
+    if (!len || len>d->length) return false;
+    size_t pos=e->caret.cursor;
+    // Visit at most one full buffer, including a wrap back to the current match.
+    for (size_t visited=0; visited<=d->length; visited++) {
+        if (visited || !inclusive) {
+            if (reverse) pos=pos ? previous(d,pos) : d->length;
+            else pos=pos==d->length ? 0 : next_char(d,pos);
+        }
+        if (pos<=d->length-len && !memcmp(d->bytes+pos,query,len)) {
+            e->caret.cursor=pos;
+            return true;
+        }
+        if (pos==e->caret.cursor && (visited || !inclusive)) break;
+    }
+    return false;
+}
+
+void resize_pane(Tab *t, bool vertical, int pixels) {
+    int node=t->focus;
+    while (node!=t->root) {
+        int parent=0;
+        while (t->branches[parent].first!=node && t->branches[parent].second!=node) parent++;
+        Branch *b=&t->branches[parent];
+        if (b->stacked==vertical) {
+            int span=(vertical ? b->area.h : b->area.w)-1;
+            int minimum=vertical ? 58 : 74;
+            if (span<2*minimum) return;
+            int size=(int)(b->ratio*span)+(b->first==node ? pixels : -pixels);
+            if (size<minimum) size=minimum;
+            if (size>span-minimum) size=span-minimum;
+            b->ratio=(float)size/span;
+            return;
+        }
+        node=MAX_PANES+parent;
+    }
+}

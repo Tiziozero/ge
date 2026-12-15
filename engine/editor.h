@@ -1,0 +1,63 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef struct {
+    char *bytes;
+    size_t length, capacity;
+    bool dirty, crlf;
+} Document;
+
+typedef struct {
+    size_t cursor, top, left;
+} Pane;
+
+enum { MAX_PANES=16, MAX_TABS=9 };
+typedef struct { int x, y, w, h; } Rect;
+typedef struct {
+    int first, second;
+    bool stacked;
+    float ratio;
+    Rect area, divider;
+} Branch;
+
+typedef struct {
+    Rect boxes[MAX_PANES];
+    Branch branches[MAX_PANES-1];
+    int count, focus, root;
+} Tab;
+
+typedef struct Edit Edit;
+typedef struct {
+    Edit *roots, *current, *saved, *allocated;
+    bool joining, linewise;
+    char *reg;
+    Document doc;
+    Pane caret;
+    char query[256];
+} Editor;
+
+
+typedef enum { LEFT, RIGHT, UP, DOWN, HOME, END, BACKSPACE, DELETE_NEXT } Action;
+
+bool init_editor(Editor *e, const char *bytes, size_t length);
+Pane *focused(Editor *e);
+size_t next_char(const Document *d, size_t pos);
+size_t line_start(const Document *d, size_t pos);
+size_t line_end(const Document *d, size_t pos);
+size_t column(const Document *d, size_t pos);
+size_t at_column(const Document *d, size_t start, size_t col);
+bool insert(Editor *e, const char *text);
+void action(Editor *e, Action key);
+bool split(Tab *tab, bool stacked);
+void close_pane(Tab *tab);
+void layout(Tab *tab, Rect area);
+void focus_direction(Tab *tab, Action dir);
+void half_page(Editor *e, int rows, bool down);
+void reveal_cursor(const Document *d, Pane *p, int rows, size_t cols);
+size_t previous(const Document *d, size_t pos);
+bool replace(Editor *e, size_t first, size_t last, const char *text);
+void destroy_editor(Editor *e);
+void history_step(Editor *e, bool redo, bool alternate);
+bool find_match(Editor *e, const char *query, bool reverse, bool inclusive);
+void resize_pane(Tab *t, bool vertical, int pixels);
