@@ -9,14 +9,20 @@ static const char *names[] = {
     "none","normal","insert","append","insert_indent","append_end",
     "visual","visual_line","cut","cut_back","substitute","change_line",
     "delete","change","delete_end","change_end",
-    "left","right","up","down","line_start","line_end","word","back_word","word_end","find_char","find_back","till","till_back",
+    "left","right","up","down","line_start","line_end","word","back_word","word_end","find_char","find_back","till","till_back","first_line","last_line",
     "backspace","delete_next","newline","tab",
     "open_below","open_above","yank","yank_line","put_after","put_before",
     "undo","redo","other_branch","replace_char","command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
     "focus_left","focus_right","focus_up","focus_down","new_tab","close_tab",
     "tab_1","tab_2","tab_3","tab_4","tab_5","tab_6","tab_7","tab_8","tab_9",
     "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","copy_os",
-    "zoom_in","zoom_out","zoom_reset","swap_left","swap_right","swap_up","swap_down","reload"
+    "zoom_in","zoom_out","zoom_reset","swap_left","swap_right","swap_up","swap_down","reload",
+    "accept","open_right","open_tab","parent","refresh","filter","clear_filter",
+    "create_file","create_folder","rename","delete_file","terminal_enter","pointer_select","pointer_move"
+};
+
+static const char *scope_names[]={
+    "global","file","explorer","image","terminal","search","command","filename","filter"
 };
 
 static const Theme rose_pine = {{
@@ -54,7 +60,7 @@ int parse_map(Keymap *map, const char *text) {
     while (*text) {
         line++;
         size_t n = strcspn(text,"\n");
-        char buf[1100], mode[16], name[48], extra;
+        char buf[1100], directive[16], scope[16], mode[16], name[48], extra;
         if (n >= sizeof buf) return line;
         memcpy(buf,text,n);
         buf[n] = 0;
@@ -98,18 +104,24 @@ int parse_map(Keymap *map, const char *text) {
         }
         if (next.count==256) return line;
         Binding *b = &next.entries[next.count];
-        if (sscanf(p,"%15s %47s %47s %c",mode,b->key,name,&extra)!=3) return line;
+        if (sscanf(p,"%15s %15s %15s %47s %47s %c",directive,scope,mode,b->key,name,&extra)!=5 ||
+            strcmp(directive,"keymap")) return line;
+        size_t scope_id=0;
+        while (scope_id<sizeof scope_names/sizeof scope_names[0] && strcmp(scope_names[scope_id],scope)) scope_id++;
+        if (scope_id==sizeof scope_names/sizeof scope_names[0]) return line;
+        b->scope=(Scope)scope_id;
         if (!strcmp(mode,"all")) b->mode = ANY;
         else if (!strcmp(mode,"normal")) b->mode = NORMAL;
         else if (!strcmp(mode,"insert")) b->mode = INSERT;
         else if (!strcmp(mode,"visual")) b->mode = VISUAL;
         else return line;
         size_t id = 0;
-        while (id<=RELOAD && strcmp(name,names[id])) id++;
-        if (id>RELOAD) return line;
+        if (!strcmp(name,"cancel")) id=ESCAPE;
+        else while (id<COMMAND_COUNT && strcmp(name,names[id])) id++;
+        if (id==COMMAND_COUNT) return line;
         b->command = (Command)id;
         for (int i=0; i<next.count; i++)
-            if (next.entries[i].mode==b->mode && !strcmp(next.entries[i].key,b->key)) return line;
+            if (next.entries[i].scope==b->scope && next.entries[i].mode==b->mode && !strcmp(next.entries[i].key,b->key)) return line;
         next.count++;
     }
     if (!next.count) return 1;
@@ -117,16 +129,18 @@ int parse_map(Keymap *map, const char *text) {
     return 0;
 }
 
-Command lookup(const Keymap *map, Mode mode, const char *key) {
-    Command fallback = NONE;
+Command lookup(const Keymap *map, Scope scope, Mode mode, const char *key) {
     if (mode==LINES) mode=VISUAL;
-    for (int i=0; i<map->count; i++) {
-        const Binding *b = &map->entries[i];
-        if (strcmp(key,b->key)) continue;
-        if (mode==b->mode) return b->command;
-        if (b->mode==ANY) fallback=b->command;
+    int best=-1;
+    Command command=NONE;
+    for (int i=0;i<map->count;i++) {
+        const Binding *b=&map->entries[i];
+        if ((b->scope!=scope && b->scope!=S_GLOBAL) || (b->mode!=mode && b->mode!=ANY) ||
+            strcmp(key,b->key)) continue;
+        int rank=2*(b->scope==scope)+(b->mode==mode);
+        if (rank>best) { best=rank; command=b->command; }
     }
-    return fallback;
+    return command;
 }
 
 void normalize(Modal *m, Editor *e) {
@@ -270,6 +284,24 @@ static bool seek_char(Document *d, size_t *pos, Command cmd, const char *target,
     return true;
 }
 
+static size_t goto_line(const Document *doc, unsigned number) {
+    size_t start=0;
+    if (!number && doc->length) {
+        start=line_start(doc,doc->bytes[doc->length-1]=='\n' ? previous(doc,doc->length) : doc->length);
+    } else {
+        while (number>1) {
+            size_t end=line_end(doc,start);
+            size_t next=next_char(doc,end);
+            if (next>=doc->length) break;
+            start=next;
+            number--;
+        }
+    }
+    size_t at=start;
+    while (doc->bytes[at]==' ' || doc->bytes[at]=='\t') at++;
+    return at==line_end(doc,start) ? start : at;
+}
+
 static bool replace_chars(Editor *e, unsigned count, const char *character) {
     Document *doc=&e->doc;
     Pane *pane=focused(e);
@@ -305,6 +337,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
     selection(m,e,&lo,&hi);
     bool visual=m->mode==VISUAL || m->mode==LINES;
     Command op=m->pending;
+    bool explicit_count=m->count || m->prefix;
     unsigned count=(m->count ? m->count : 1)*(m->prefix ? m->prefix : 1);
     if (count>9999) count=9999;
     m->pending=NONE;
@@ -316,7 +349,8 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         normalize(m,e);
         return true;
     }
-    bool motion=cmd>=MOVE_LEFT && cmd<=TILL_BACK;
+    bool jump=cmd==FIRST_LINE || cmd==LAST_LINE;
+    bool motion=cmd>=MOVE_LEFT && cmd<=LAST_LINE;
     if (op && !motion && cmd!=op) return true;
     if (cmd==REPLACE_CHAR) return replace_chars(e,count,m->target);
     if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) {
@@ -366,14 +400,15 @@ bool execute(Modal *m, Editor *e, Command cmd) {
     }
     if (!visual && !op && (cmd==DELETE_OP || cmd==CHANGE_OP || cmd==YANK)) {
         m->pending=cmd;
-        m->prefix=count;
+        m->prefix=explicit_count ? count : 0;
         return true;
     }
     bool change=op==CHANGE_OP || cmd==CHANGE_OP || cmd==CHANGE_END ||
                 cmd==CHANGE_LINE || cmd==SUBSTITUTE;
     bool whole=cmd==YANK_LINE || m->mode==LINES || cmd==CHANGE_LINE || (op && cmd==op);
     if (motion) {
-        if (seeking) {
+        if (jump) p->cursor=goto_line(d,cmd==LAST_LINE && !explicit_count ? 0 : count);
+        else if (seeking) {
             if (!seek_char(d,&p->cursor,cmd,m->target,count)) return true;
         } else if (cmd==WORD_END) {
             for (unsigned i=0; i<count; i++) {
@@ -386,7 +421,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         lo=p->cursor<pos ? p->cursor : pos;
         hi=p->cursor>pos ? p->cursor : pos;
         if ((seeking || cmd==WORD_END) && hi<d->length) hi=next_char(d,hi);
-        whole=cmd==MOVE_UP || cmd==MOVE_DOWN;
+        whole=jump || cmd==MOVE_UP || cmd==MOVE_DOWN;
         if (change && cmd==WORD_F && kind(d->bytes[pos]))
             while (hi>lo && !kind(d->bytes[previous(d,hi)])) hi=previous(d,hi);
     } else if (cmd==NONE) return true;

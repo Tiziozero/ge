@@ -1,4 +1,5 @@
 #pragma once
+#include "../engine/modal.h"
 #include <SDL3/SDL.h>
 
 typedef struct {
@@ -15,6 +16,6 @@ typedef struct {
 
 void shell_start(Shell *s);
 void shell_poll(Shell *s);
-void shell_input(Shell *s, const char *token, bool printable);
+void shell_input(Shell *s, const char *text, Command cmd);
 
 void shell_destroy(Shell *s);

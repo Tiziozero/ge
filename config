@@ -1,0 +1,265 @@
+# Appearance
+@font CascadiaMono.ttf
+@font_size 16
+@resize_step 24
+
+@theme rose-pine
+@syntax on
+
+@color base      #11001c
+@color surface   #1f1d2e
+@color overlay   #26233a
+@color muted     #6e6a86
+@color subtle    #908caa
+@color text      #e0def4
+@color love      #eb6f92
+@color gold      #f6c177
+@color rose      #ebbcba
+@color pine      #31748f
+@color foam      #9ccfd8
+@color iris      #c4a7e7
+
+@color line      #21202e
+@color selection #403d52
+@color divider   #524f67
+
+# One binding per line: keymap <scope> <mode> <key> <action>
+# SCOPE: global, file, explorer, image, terminal, search, command, filename, filter
+# MODE: all, normal, insert, visual. Commas join keys in a sequence.
+
+# Alt. Focus, arrange and navigate the workspace.
+keymap global    all     Alt+h             focus_left
+keymap global    all     Alt+j             focus_down
+keymap global    all     Alt+k             focus_up
+keymap global    all     Alt+l             focus_right
+keymap global    all     Alt+w             cycle
+
+keymap global    all     Alt+Left          swap_left
+keymap global    all     Alt+Right         swap_right
+keymap global    all     Alt+Up            swap_up
+keymap global    all     Alt+Down          swap_down
+keymap global    all     Alt+Shift+h       size_left
+keymap global    all     Alt+Shift+j       size_down
+keymap global    all     Alt+Shift+k       size_up
+keymap global    all     Alt+Shift+l       size_right
+
+keymap global    all     Alt+v             split_right
+keymap global    all     Alt+s             split_down
+keymap global    all     Alt+e             explorer
+keymap global    all     Alt+t             terminal
+keymap global    all     Alt+q             close_view
+keymap global    all     Alt+n             new_tab
+keymap global    all     Alt+Shift+q       close_tab
+keymap global    all     Alt+1             tab_1
+keymap global    all     Alt+2             tab_2
+keymap global    all     Alt+3             tab_3
+keymap global    all     Alt+4             tab_4
+keymap global    all     Alt+5             tab_5
+keymap global    all     Alt+6             tab_6
+keymap global    all     Alt+7             tab_7
+keymap global    all     Alt+8             tab_8
+keymap global    all     Alt+9             tab_9
+
+# Alt. Navigate the active buffer or find a destination.
+keymap file      all     Alt+d             half_down
+keymap file      all     Alt+u             half_up
+keymap file      all     Alt+f             find
+keymap global    all     Alt+p             find_file
+keymap global    all     Alt+g             grep
+
+# Ctrl+Shift. File actions and OS clipboard.
+keymap global    all     Ctrl+Shift+o      open
+keymap file      all     Ctrl+Shift+s      save
+keymap file      all     Ctrl+Shift+a      save_as
+keymap global    all     Ctrl+Shift+c      copy_os
+keymap global    all     Ctrl+Shift+v      paste
+
+# Display and configuration.
+keymap global    all     Ctrl+Plus         zoom_in
+keymap global    all     Ctrl+Shift+Plus   zoom_in
+keymap global    all     Ctrl+Minus        zoom_out
+keymap global    all     Ctrl+0            zoom_reset
+keymap global    all     F5                reload
+
+# Modal editing and basic text movement.
+keymap file      all     Escape            normal
+keymap file      all     Left              left
+keymap file      all     Right             right
+keymap file      all     Up                up
+keymap file      all     Down              down
+keymap file      all     Home              line_start
+keymap file      all     End               line_end
+keymap file      all     Ctrl+c            normal
+
+keymap file      insert  Return            newline
+keymap file      insert  Tab               tab
+keymap file      insert  Backspace         backspace
+keymap file      insert  Delete            delete_next
+
+keymap file      normal  h                 left
+keymap file      normal  j                 down
+keymap file      normal  k                 up
+keymap file      normal  l                 right
+keymap file      normal  w                 word
+keymap file      normal  b                 back_word
+keymap file      normal  0                 line_start
+keymap file      normal  $                 line_end
+keymap file      normal  i                 insert
+keymap file      normal  I                 insert_indent
+keymap file      normal  a                 append
+keymap file      normal  A                 append_end
+keymap file      normal  v                 visual
+keymap file      normal  V                 visual_line
+keymap file      normal  x                 cut
+keymap file      normal  r                 replace_char
+keymap file      normal  X                 cut_back
+keymap file      normal  s                 substitute
+keymap file      normal  S                 change_line
+keymap file      normal  d                 delete
+keymap file      normal  D                 delete_end
+keymap file      normal  c                 change
+keymap file      normal  C                 change_end
+
+keymap file      visual  h                 left
+keymap file      visual  j                 down
+keymap file      visual  k                 up
+keymap file      visual  l                 right
+keymap file      visual  w                 word
+keymap file      visual  b                 back_word
+keymap file      visual  0                 line_start
+keymap file      visual  $                 line_end
+keymap file      visual  v                 visual
+keymap file      visual  V                 visual_line
+keymap file      visual  x                 cut
+keymap file      visual  X                 delete_end
+keymap file      visual  d                 delete
+keymap file      visual  D                 delete_end
+keymap file      visual  c                 change
+keymap file      visual  C                 change_end
+keymap file      visual  s                 substitute
+keymap file      visual  S                 change_line
+
+keymap file      normal  o                 open_below
+keymap file      normal  O                 open_above
+keymap file      normal  y                 yank
+keymap file      normal  Y                 yank_line
+keymap file      visual  y                 yank
+keymap file      visual  Y                 yank_line
+keymap file      normal  p                 put_after
+keymap file      normal  P                 put_before
+keymap file      visual  p                 put_after
+keymap file      visual  P                 put_before
+keymap file      normal  u                 undo
+keymap file      normal  Ctrl+r            redo
+keymap file      normal  Ctrl+Shift+r      other_branch
+keymap file      normal  :                 command
+
+keymap file      normal  n                 find_next
+keymap file      normal  ?                 find_prev
+keymap file      normal  N                 find_prev
+keymap file      normal  e                 word_end
+keymap file      normal  f                 find_char
+keymap file      normal  F                 find_back
+keymap file      normal  t                 till
+keymap file      normal  T                 till_back
+keymap file      visual  e                 word_end
+keymap file      visual  f                 find_char
+keymap file      visual  F                 find_back
+keymap file      visual  t                 till
+keymap file      visual  T                 till_back
+
+# Document navigation. Prefix either motion with a line number.
+keymap file      normal  g,g               first_line
+keymap file      normal  G                 last_line
+keymap file      visual  g,g               first_line
+keymap file      visual  G                 last_line
+
+# Explorer: navigation, filtering and file operations.
+keymap explorer  normal  /                 filter
+keymap explorer  normal  Escape            clear_filter
+keymap explorer  normal  Ctrl+c            clear_filter
+keymap explorer  normal  r                 rename
+keymap explorer  normal  R                 refresh
+keymap explorer  normal  a                 create_file
+keymap explorer  normal  A                 create_folder
+keymap explorer  normal  Delete            delete_file
+keymap explorer  normal  j                 down
+keymap explorer  normal  Down              down
+keymap explorer  normal  k                 up
+keymap explorer  normal  Up                up
+keymap explorer  normal  h                 parent
+keymap explorer  normal  Left              parent
+keymap explorer  normal  Backspace         parent
+keymap explorer  normal  l                 accept
+keymap explorer  normal  Right             accept
+keymap explorer  normal  Return            accept
+keymap explorer  normal  Ctrl+Return       open_right
+keymap explorer  normal  Shift+Return      open_tab
+
+# Image: pan. The global zoom keys also control the viewer.
+keymap image     normal  h                 left
+keymap image     normal  Left              left
+keymap image     normal  j                 down
+keymap image     normal  Down              down
+keymap image     normal  k                 up
+keymap image     normal  Up                up
+keymap image     normal  l                 right
+keymap image     normal  Right             right
+keymap image     normal  Escape            normal
+
+# Terminal: send Enter to the shell, or restart an exited shell.
+keymap terminal  normal  Return            terminal_enter
+
+# Search: current file, file finder and grep results.
+keymap search    insert  Escape            cancel
+keymap search    insert  Ctrl+c            cancel
+keymap search    insert  Return            accept
+keymap search    insert  Ctrl+Return       open_right
+keymap search    insert  Shift+Return      open_tab
+keymap search    insert  Up                up
+keymap search    insert  Ctrl+k            up
+keymap search    insert  Down              down
+keymap search    insert  Ctrl+j            down
+keymap search    insert  Backspace         backspace
+keymap search    insert  Ctrl+v            paste
+
+# Command prompt.
+keymap command   insert  Escape            cancel
+keymap command   insert  Ctrl+c            cancel
+keymap command   insert  Backspace         backspace
+keymap command   insert  Ctrl+v            paste
+keymap command   insert  Return            accept
+
+# File and folder name prompt.
+keymap filename  insert  Escape            cancel
+keymap filename  insert  Ctrl+c            cancel
+keymap filename  insert  Backspace         backspace
+keymap filename  insert  Ctrl+v            paste
+keymap filename  insert  Return            accept
+
+# Explorer filter prompt.
+keymap filter    insert  Escape            cancel
+keymap filter    insert  Ctrl+c            cancel
+keymap filter    insert  Backspace         backspace
+keymap filter    insert  Ctrl+v            paste
+keymap filter    insert  Return            accept
+
+# Pointer: select tabs or panes, drag dividers or terminal selections, and move panes.
+keymap global    all     Mouse1            pointer_select
+keymap global    all     Alt+Mouse1        pointer_move
+
+
+keymap explorer  normal  g,g               first_line
+keymap explorer  normal  G                 last_line
+keymap explorer  normal  Home              first_line
+keymap explorer  normal  End               last_line
+keymap explorer  normal  Alt+d             half_down
+keymap explorer  normal  Alt+u             half_up
+keymap explorer  normal  PageDown          half_down
+keymap explorer  normal  PageUp            half_up
+keymap explorer  normal  f                 find_char
+keymap explorer  normal  F                 find_back
+keymap explorer  normal  n                 find_next
+keymap explorer  normal  N                 find_prev
+keymap explorer  normal  Alt+f             filter
+keymap filename  insert  Tab               tab

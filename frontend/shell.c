@@ -130,24 +130,24 @@ void shell_destroy(Shell *s) {
 }
 #endif
 
-void shell_input(Shell *s, const char *token, bool printable) {
+void shell_input(Shell *s, const char *token, Command cmd) {
     size_t len=strlen(s->command);
-    if (printable) {
+    if (token) {
         if (strlen(token)<sizeof s->command-len) strcpy(s->command+len,token);
-    } else if (!strcmp(token,"Escape")) s->editing=false;
-    else if (!strcmp(token,"Return")) shell_start(s);
-    else if (!strcmp(token,"Backspace")) {
+    } else if (cmd==ESCAPE) s->editing=false;
+    else if (cmd==ACCEPT) shell_start(s);
+    else if (cmd==ERASE) {
         if (!len) {
             s->editing=false;
             return;
         }
         do { len--; } while (len && (s->command[len]&0xc0)==0x80);
         s->command[len]=0;
-    } else if (!strcmp(token,"Ctrl+v")) {
+    } else if (cmd==PASTE) {
         char *clip=SDL_GetClipboardText();
         if (clip) {
             clip[strcspn(clip,"\r\n")]=0;
-            shell_input(s,clip,true);
+            shell_input(s,clip,NONE);
             SDL_free(clip);
         }
     }

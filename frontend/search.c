@@ -126,28 +126,28 @@ void search_update(Search *s, Editor *e) {
     }
 }
 
-void search_key(Search *s, Editor *e, const char *name, bool printable) {
+void search_key(Search *s, Editor *e, const char *name, Command cmd) {
     size_t len=strlen(s->query);
-    if (printable) {
+    if (name) {
         if (strlen(name)>=sizeof s->query-len) return;
         stop_scan(s);
         strcpy(s->query+len,name);
-    } else if (!strcmp(name,"Backspace") && len) {
+    } else if (cmd==ERASE && len) {
         stop_scan(s);
         do { len--; } while (len && (s->query[len]&0xc0)==0x80);
         s->query[len]=0;
-    } else if (!strcmp(name,"Ctrl+v")) {
+    } else if (cmd==PASTE) {
         char *text=SDL_GetClipboardText();
         if (text) {
             text[strcspn(text,"\r\n")]=0;
-            search_key(s,e,text,true);
+            search_key(s,e,text,NONE);
             SDL_free(text);
         }
         return;
     } else {
         int step=0;
-        if (!strcmp(name,"Down") || !strcmp(name,"Ctrl+j")) step=1;
-        if (!strcmp(name,"Up") || !strcmp(name,"Ctrl+k")) step=-1;
+        if (cmd==MOVE_DOWN) step=1;
+        if (cmd==MOVE_UP) step=-1;
         if (!step) return;
         if (s->mode==FIND_TEXT) s->found=find_match(e,s->query,step<0,false);
         else {

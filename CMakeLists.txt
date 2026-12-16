@@ -14,4 +14,6 @@ endif()
 target_link_libraries(ge PRIVATE engine SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 add_custom_command(TARGET ge POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_CURRENT_SOURCE_DIR}/keys.map" "$<TARGET_FILE_DIR:ge>/keys.map")
+    "${CMAKE_CURRENT_SOURCE_DIR}/config" "$<TARGET_FILE_DIR:ge>/config"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/CascadiaMono.ttf" "$<TARGET_FILE_DIR:ge>/CascadiaMono.ttf")

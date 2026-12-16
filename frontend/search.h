@@ -23,4 +23,4 @@ typedef struct {
 
 void search_reset(Search *s);
 void search_update(Search *s, Editor *e);
-void search_key(Search *s, Editor *e, const char *name, bool printable);
+void search_key(Search *s, Editor *e, const char *text, Command cmd);
