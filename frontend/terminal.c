@@ -97,10 +97,9 @@ void terminal_input(Terminal *t,const char *key,bool text) {
         if (!strcmp(key,keys[i].name)) vterm_keyboard_key(t->vt,keys[i].code,VTERM_MOD_NONE);
 }
 
-void terminal_paste(Terminal *t) {
+// Cleans text in place before sending it.
+void terminal_paste(Terminal *t,char *raw) {
     if (!t->pty) return;
-    char *raw=SDL_GetClipboardText();
-    if (!raw) return;
     t->anchor=-1;
     vterm_keyboard_start_paste(t->vt);
     char *out=raw;
@@ -111,15 +110,14 @@ void terminal_paste(Terminal *t) {
     }
     enqueue(raw,(size_t)(out-raw),t);
     vterm_keyboard_end_paste(t->vt);
-    SDL_free(raw);
 }
 
-void terminal_copy(Terminal *t) {
-    if (t->anchor<0) return;
+bool terminal_copy(Terminal *t) {
+    if (t->anchor<0) return false;
     int lo=SDL_min(t->anchor,t->end),hi=SDL_max(t->anchor,t->end);
     size_t capacity=(size_t)(hi-lo+1)*(4*VTERM_MAX_CHARS_PER_CELL+1)+1;
     char *buf=SDL_malloc(capacity);
-    if (!buf) return;
+    if (!buf) return false;
     size_t used=0;
     for (int row=lo/t->cols;row<=hi/t->cols;row++) {
         if (row!=lo/t->cols) buf[used++]='\n';
@@ -128,6 +126,7 @@ void terminal_copy(Terminal *t) {
         used+=vterm_screen_get_text(t->screen,buf+used,capacity-used-1,rect);
     }
     buf[used]=0;
-    SDL_SetClipboardText(buf);
+    bool ok=SDL_SetClipboardText(buf);
     SDL_free(buf);
+    return ok;
 }

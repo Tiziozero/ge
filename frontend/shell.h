@@ -9,6 +9,7 @@ typedef struct {
     SDL_Process *process;
 #endif
     char command[4096], output[16384];
+    char dir[1024]; /* where the command runs, or empty for the current directory */
     size_t used, received;
     bool editing, visible;
     int status;

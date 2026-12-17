@@ -1,4 +1,5 @@
 #include "view.h"
+#include "../engine/config.h"
 #include <SDL3/SDL_main.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@ typedef struct {
 } App;
 static void finish_path(App *a);
 static void complete_path(View *v);
+static void refresh_explorers(App *a);
 
 
 static Page *page(App *a) { return &a->ws.pages[a->ws.active]; }
@@ -68,6 +70,8 @@ static bool background(App *a) {
     if (shell->process) {
         size_t before=shell->received;
         shell_poll(shell);
+        // The command may have changed files on screen.
+        if (!shell->process && !a->view.file_action && !a->view.dialog.count) refresh_explorers(a);
         if (shell->visible && (before!=shell->received || !shell->process)) draw(&a->view);
     }
     return running || search->thread || shell->process;
@@ -376,21 +380,25 @@ static void type_text(App *a, const char *text) {
 }
 
 static bool reload_map(App *a) {
-    char *path = NULL;
-    if (SDL_asprintf(&path,"%sconfig",SDL_GetBasePath())<0) return false;
-    char *source=SDL_LoadFile(path,NULL);
+    const char *base=SDL_GetBasePath();
+    char *path=NULL;
+    if (!base || SDL_asprintf(&path,"%sinit.lua",base)<0) {
+        error(a,SDL_GetError());
+        return false;
+    }
+    size_t length;
+    char *source=SDL_LoadFile(path,&length);
     SDL_free(path);
     if (!source) {
-        error(a,"Place config beside the executable.");
+        error(a,"Could not read init.lua beside the executable.");
         return false;
     }
     Keymap next;
-    int line=parse_map(&next,source);
+    char detail[1024];
+    bool ok=load_config(&next,source,length,base,detail,sizeof detail);
     SDL_free(source);
-    if (line) {
-        char message[128];
-        SDL_snprintf(message,sizeof message,"Invalid config at line %d. Reload cancelled.",line);
-        error(a,message);
+    if (!ok) {
+        error(a,detail);
         return false;
     }
     if (!set_font(&a->view,next.font,next.font_size)) {
@@ -454,9 +462,10 @@ static Command sequence_key(App *a, Scope scope, Mode mode, const char *name, Co
     return NONE;
 }
 
-static bool start_panel(Panel *p,Command cmd) {
+// A second explorer starts in the same folder, ready for moving files between panes.
+static bool start_panel(Panel *p,Command cmd,const Panel *from) {
     if (cmd==EXPLORER) {
-        if (!browse(&p->explorer,NULL)) return false;
+        if (!browse(&p->explorer,from->kind==PANEL_EXPLORER ? from->explorer.dir : NULL)) return false;
         p->kind=PANEL_EXPLORER;
     } else if (cmd==TERMINAL) {
         p->terminal=terminal_open(80,24);
@@ -467,23 +476,57 @@ static bool start_panel(Panel *p,Command cmd) {
 }
 
 
-static void copy_editor(Modal *m,Editor *e) {
+// Copy or cut the selection, or the whole line when nothing is selected.
+static void copy_editor(App *a,bool cut) {
+    Modal *m=&a->view.modal;
+    Editor *e=&panel(a)->editor;
+    bool visual=m->mode==VISUAL || m->mode==LINES;
     size_t lo,hi;
     selection(m,e,&lo,&hi);
-    if (m->mode!=VISUAL && m->mode!=LINES) {
+    if (!visual) {
         lo=line_start(&e->doc,lo);
         hi=line_end(&e->doc,hi);
     }
     char *text=SDL_strndup(e->doc.bytes+lo,hi-lo);
-    if (text) SDL_SetClipboardText(text);
+    bool ok=text && SDL_SetClipboardText(text);
     SDL_free(text);
+    if (!ok) { error(a,SDL_GetError()); return; }
+    if (cut) {
+        Mode before=m->mode;
+        m->pending=NONE;
+        m->count=m->prefix=0;
+        // Without a selection this is the two-key "delete line".
+        ok=execute(m,e,DELETE_OP) && (visual || execute(m,e,DELETE_OP));
+        if (before==INSERT) m->mode=INSERT;
+        if (!ok) { error(a,"Out of memory."); return; }
+    }
+    SDL_snprintf(a->view.hint,sizeof a->view.hint,"%s %s",visual ? "Selection" : "Line",cut ? "cut" : "copied");
+}
+
+// Text from the clipboard. Copied files become their paths, quoted for a terminal when needed.
+static char *clipboard_text(bool quote) {
+    char *text=SDL_GetClipboardText();
+    if (text && *text) return text;
+    SDL_free(text);
+    FileList files;
+    if (!files_from_os(&files)) return NULL;
+    size_t length=1;
+    for (int i=0;i<files.count;i++) length+=strlen(files.paths[i])+3;
+    text=SDL_calloc(1,length);
+    for (int i=0;text && i<files.count;i++) {
+        const char *mark=quote && strchr(files.paths[i],' ') ? "\"" : "";
+        size_t n=strlen(text);
+        SDL_snprintf(text+n,length-n,"%s%s%s%s",i ? (quote ? " " : "\n") : "",mark,files.paths[i],mark);
+    }
+    free_files(&files);
+    return text;
 }
 
 static void zoom(App *a,Command cmd) {
     Panel *current=panel(a);
     if (current->kind==PANEL_IMAGE && !a->view.search.mode && !a->view.shell.editing) {
         Tab *tab=&page(a)->layout;
-        zoom_image(&current->image,tab->boxes[tab->focus],cmd);
+        zoom_image(&a->view,&current->image,tab->boxes[tab->focus],cmd);
         return;
     }
     int size=cmd==ZOOM_RESET ? a->map.font_size : a->view.size+(cmd==ZOOM_IN ? 1 : -1);
@@ -508,111 +551,378 @@ static bool entry_name_valid(const char *name) {
     return true;
 }
 
-static void finish_file_action(App *a,FileAction action) {
-    Explorer *x=&panel(a)->explorer;
-    bool selected=action==ENTRY_FILE_RENAME || action==ENTRY_FILE_DELETE;
-    if (selected && (!x->count || visible_entry(x,x->selected).directory)) {
-        error(a,"Select a file first.");
-        return;
-    }
-    const char *oldname=selected ? visible_entry(x,x->selected).name : NULL;
-    const char *name=action==ENTRY_FILE_DELETE ? oldname : a->view.entry_name;
-    if (action!=ENTRY_FILE_DELETE && !entry_name_valid(name)) {
-        error(a,"Enter a valid name in this directory.");
-        return;
-    }
-    if (action==ENTRY_FILE_DELETE) {
-        static const char *const buttons[]={"Cancel","Delete"};
-        if (ask(a,"Permanently delete this file?",oldname,buttons,2)!=1) return;
-    }
-    char *dest=NULL, *source=NULL;
-    Panel *affected[MAX_TABS*MAX_PANES];
-    char *replacement[MAX_TABS*MAX_PANES]={0};
+// A panel showing a file that is about to move or be deleted, or something inside it.
+typedef struct { Panel *panel; int item; char *below; } OpenPanel;
+
+static int find_open(App *a,const FileList *files,OpenPanel *open) {
     int count=0;
-    if (SDL_asprintf(&dest,"%s%s",x->dir,name)<0 ||
-        (selected && SDL_asprintf(&source,"%s%s",x->dir,oldname)<0)) goto failed;
-    for (int i=0;selected && i<a->ws.count;i++) {
-        Page *pg=&a->ws.pages[i];
-        for (int j=0;j<pg->layout.count;j++) {
-            Panel *p=&pg->panels[j];
-            if (!same_path(source,p->path)) continue;
-            if (action==ENTRY_FILE_RENAME && !(replacement[count]=SDL_strdup(dest))) goto failed;
-            affected[count++]=p;
-        }
-    }
-    if (!change_entry(action,source,dest)) goto failed;
-    for (int i=0;i<count;i++) {
-        Panel *p=affected[i];
-        SDL_free(p->path);
-        p->path=replacement[i];
-        if (action==ENTRY_FILE_DELETE && p->kind==PANEL_EDITOR) p->editor.doc.dirty=true;
-    }
-    a->view.file_action=ENTRY_FILE_IDLE;
-    // Refresh other views first. Refreshing x replaces its directory string.
     for (int i=0;i<a->ws.count;i++) {
         Page *pg=&a->ws.pages[i];
         for (int j=0;j<pg->layout.count;j++) {
             Panel *p=&pg->panels[j];
-            if (p->kind==PANEL_EXPLORER && &p->explorer!=x && same_path(x->dir,p->explorer.dir))
-                if (!browse(&p->explorer,p->explorer.dir)) error(a,SDL_GetError());
+            bool listing=p->kind==PANEL_EXPLORER;
+            const char *path=listing ? p->explorer.dir : p->path;
+            for (int k=0;path && k<files->count;k++) {
+                char *below=path_below(files->paths[k],path);
+                if (!below && !listing && same_path(files->paths[k],path)) below=SDL_strdup("");
+                if (!below) continue;
+                open[count++]=(OpenPanel){p,k,below};
+                break;
+            }
         }
     }
-    int index=x->selected;
-    if (!browse(x,x->dir)) error(a,SDL_GetError());
+    return count;
+}
+
+// Point open panels at the new paths. An empty path means the item was deleted.
+static void follow_files(App *a,OpenPanel *open,int count,char *const *results,const char *fallback) {
+    for (int i=0;i<count;i++) {
+        Panel *p=open[i].panel;
+        const char *now=results[open[i].item];
+        char *path=NULL;
+        if (now && *now && SDL_asprintf(&path,"%s%s",now,open[i].below)<0) error(a,"Out of memory.");
+        SDL_free(open[i].below);
+        if (!now || (*now && !path)) continue;
+        if (p->kind==PANEL_EXPLORER) {
+            if (!browse(&p->explorer,path ? path : fallback)) error(a,SDL_GetError());
+            SDL_free(path);
+        } else {
+            SDL_free(p->path);
+            p->path=path;
+            if (!path && p->kind==PANEL_EDITOR) p->editor.doc.dirty=true;
+        }
+    }
+}
+
+static void refresh_explorers(App *a) {
+    for (int i=0;i<a->ws.count;i++) {
+        Page *pg=&a->ws.pages[i];
+        for (int j=0;j<pg->layout.count;j++) {
+            Panel *p=&pg->panels[j];
+            if (p->kind==PANEL_EXPLORER && !browse(&p->explorer,p->explorer.dir)) error(a,SDL_GetError());
+        }
+    }
+}
+
+// Wait for a file job, offering Cancel once it takes long enough to notice.
+static void wait_for_job(App *a,FileJob *job,const char *heading) {
+    SDL_Thread *thread=SDL_CreateThread(run_file_job,"ge-files",job);
+    if (!thread) { run_file_job(job); return; }
+    Uint64 start=SDL_GetTicks();
+    while (!SDL_GetAtomicInt(&job->done) && SDL_GetTicks()-start<200) SDL_Delay(2);
+    if (!SDL_GetAtomicInt(&job->done)) {
+        View *v=&a->view;
+        char detail[64];
+        v->dialog=(Dialog){.heading=heading,.detail=detail,.buttons={"Cancel"},.count=1};
+        a->pointer_button=0;
+        v->moving=v->drop=v->dragging=0;
+        while (!SDL_GetAtomicInt(&job->done)) {
+            SDL_Event event;
+            bool stop=false;
+            int files=SDL_GetAtomicInt(&job->progress);
+            SDL_snprintf(detail,sizeof detail,"%d file%s done",files,files==1 ? "" : "s");
+            background(a);
+            draw(v);
+            SDL_Delay(16);
+            while (SDL_PollEvent(&event)) {
+                if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat)
+                    stop=event.key.key==SDLK_ESCAPE || event.key.key==SDLK_RETURN;
+                if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    Rect r=v->dialog.boxes[0];
+                    stop=event.button.x>=r.x && event.button.x<r.x+r.w &&
+                         event.button.y>=r.y && event.button.y<r.y+r.h;
+                }
+                if (stop) SDL_SetAtomicInt(&job->cancel,1);
+            }
+        }
+        v->dialog=(Dialog){0};
+    }
+    SDL_WaitThread(thread,NULL);
+}
+
+// Returns true when every file was handled.
+static bool run_files(App *a,const FileList *files,const char *dir,JobKind kind,bool replace) {
+    static const char *const headings[]={"Copying files","Moving files","Deleting files"};
+    static const char *const verbs[]={"copied here","moved","deleted"};
+    Explorer *x=&panel(a)->explorer;
+    char *target=SDL_strdup(dir);
+    char **results=SDL_calloc(files->count,sizeof *results);
+    if (!target || !results) {
+        SDL_free(target);
+        SDL_free(results);
+        error(a,"Out of memory.");
+        return false;
+    }
+    OpenPanel open[MAX_TABS*MAX_PANES];
+    int affected=kind==JOB_COPY ? 0 : find_open(a,files,open);
+    FileJob job={.kind=kind,.replace=replace,.files=files,.dir=target,.results=results};
+    wait_for_job(a,&job,headings[kind]);
+
+    // An editor whose file was replaced still holds the old text, so mark it unsaved.
+    for (int i=0;replace && i<a->ws.count;i++)
+        for (int j=0;j<a->ws.pages[i].layout.count;j++) {
+            Panel *p=&a->ws.pages[i].panels[j];
+            for (int k=0;p->kind==PANEL_EDITOR && p->path && k<files->count;k++)
+                if (same_path(results[k],p->path)) p->editor.doc.dirty=true;
+        }
+    follow_files(a,open,affected,results,target);
+    clear_marks(x);
+    refresh_explorers(a);
+
+    int finished=0;
+    const char *first=NULL;
+    for (int i=0;i<files->count;i++) {
+        if (!results[i]) continue;
+        finished++;
+        if (!first) first=results[i];
+    }
+    if (first && *first && !strcmp(target,x->dir)) select_name(x,base_name(first));
+    if (finished) SDL_snprintf(a->view.hint,sizeof a->view.hint,"%d item%s %s",
+                               finished,finished==1 ? "" : "s",verbs[kind]);
+    if (*job.error) error(a,job.error);
+    for (int i=0;i<files->count;i++) SDL_free(results[i]);
+    SDL_free(results);
+    SDL_free(target);
+    return !*job.error;
+}
+
+// Ask about names already taken in dir, then copy or move.
+static bool transfer_files(App *a,const FileList *files,const char *dir) {
+    int clashes=0;
+    bool folders=false;
+    const char *example=NULL;
+    for (int i=0;i<files->count;i++) {
+        char *to=NULL;
+        if (SDL_asprintf(&to,"%s%s",dir,base_name(files->paths[i]))<0) return false;
+        if (path_exists(to) && !same_path(files->paths[i],to)) {
+            SDL_PathInfo from={0}, old={0};
+            SDL_GetPathInfo(files->paths[i],&from);
+            SDL_GetPathInfo(to,&old);
+            folders=folders || from.type!=SDL_PATHTYPE_FILE || old.type!=SDL_PATHTYPE_FILE;
+            if (!clashes++) example=base_name(files->paths[i]);
+        }
+        SDL_free(to);
+    }
+    int answer=1;
+    if (clashes) {
+        static const char *const buttons[]={"Cancel","Keep both","Replace"};
+        char detail[1024];
+        if (clashes==1) SDL_snprintf(detail,sizeof detail,"%s is already in this folder.",example);
+        else SDL_snprintf(detail,sizeof detail,"%s and %d more are already in this folder.",example,clashes-1);
+        // Replacing a whole folder would lose files that exist only in the old one.
+        answer=ask(a,"Name already in use",detail,buttons,folders ? 2 : 3);
+        if (!answer) return false;
+    }
+    return run_files(a,files,dir,files->cut ? JOB_MOVE : JOB_COPY,answer==2);
+}
+
+static void paste_files(App *a,bool os) {
+    FileList *clip=&a->view.clip, outside={0};
+    Explorer *x=&panel(a)->explorer;
+    if (os) {
+        if (!files_from_os(&outside)) { error(a,SDL_GetError()); return; }
+        bool done=transfer_files(a,&outside,x->dir);
+        if (done && outside.cut) clear_os_files();
+        free_files(&outside);
+        return;
+    }
+    if (!clip->count) { error(a,"Nothing to paste. Copy or cut some files first."); return; }
+    transfer_files(a,clip,x->dir);
+    if (!clip->cut) return;
+    // Files that have moved away cannot be pasted again.
+    int left=0;
+    for (int i=0;i<clip->count;i++) {
+        if (path_exists(clip->paths[i])) clip->paths[left++]=clip->paths[i];
+        else SDL_free(clip->paths[i]);
+    }
+    clip->count=left;
+    if (!left) free_files(clip);
+}
+
+// The files a pane stands for: an explorer's selection, or the image on show.
+static bool pane_files(Panel *p,FileList *out) {
+    if (p->kind==PANEL_EXPLORER) return chosen_files(&p->explorer,out);
+    *out=(FileList){0};
+    if (!p->path || !(out->paths=SDL_calloc(1,sizeof *out->paths))) return false;
+    bool relative=p->path[0]!='/' && p->path[0]!='\\' && p->path[1]!=':';
+    char *here=relative ? SDL_GetCurrentDirectory() : NULL;
+    SDL_asprintf(&out->paths[0],"%s%s",here ? here : "",p->path);
+    SDL_free(here);
+    if (out->paths[0]) out->count=1;
+    else free_files(out);
+    return out->count>0;
+}
+
+static void take_files(App *a,Command cmd) {
+    View *v=&a->view;
+    FileList files;
+    if (!pane_files(panel(a),&files)) return;
+    files.cut=cmd==CUT || cmd==CUT_OS;
+    char what[80];
+    if (files.count==1) SDL_snprintf(what,sizeof what,"%s",base_name(files.paths[0]));
+    else SDL_snprintf(what,sizeof what,"%d items",files.count);
+    bool ok=true;
+    if (cmd==COPY_PATH) {
+        size_t length=1;
+        for (int i=0;i<files.count;i++) length+=strlen(files.paths[i])+1;
+        char *text=SDL_calloc(1,length);
+        for (int i=0;text && i<files.count;i++) {
+            if (i) SDL_strlcat(text,"\n",length);
+            SDL_strlcat(text,files.paths[i],length);
+        }
+#ifdef _WIN32
+        for (char *p=text;p && *p;p++) if (*p=='/') *p='\\';
+#endif
+        ok=text && SDL_SetClipboardText(text);
+        SDL_free(text);
+    } else if (cmd==COPY_OS || cmd==CUT_OS) ok=files_to_os(&files);
     else {
-        x->selected=SDL_clamp(index,0,SDL_max(0,x->count-1));
-        if (action!=ENTRY_FILE_DELETE)
-            for (int i=0;i<x->count;i++)
-                if (!strcmp(visible_entry(x,i).name,name)) { x->selected=i; break; }
+        free_files(&v->clip);
+        v->clip=files;
+        files=(FileList){0};
+    }
+    free_files(&files);
+    if (!ok) { error(a,SDL_GetError()); return; }
+    if (panel(a)->kind==PANEL_EXPLORER) clear_marks(&panel(a)->explorer);
+    const char *done=cmd==COPY_PATH ? "path copied" : cmd==COPY_OS ? "copied for other apps" :
+                     cmd==CUT_OS ? "cut for other apps" : cmd==CUT ? "cut" : "copied";
+    SDL_snprintf(v->hint,sizeof v->hint,"%s %s",what,done);
+}
+
+static void delete_files(App *a) {
+    Explorer *x=&panel(a)->explorer;
+    FileList files;
+    if (!chosen_files(x,&files)) { error(a,"Nothing to delete."); return; }
+    char detail[1024]="";
+    for (int i=0;i<files.count && i<5;i++) {
+        SDL_PathInfo info;
+        bool folder=SDL_GetPathInfo(files.paths[i],&info) && info.type==SDL_PATHTYPE_DIRECTORY;
+        size_t n=strlen(detail);
+        SDL_snprintf(detail+n,sizeof detail-n,"%s%.150s%s",i ? "\n" : "",base_name(files.paths[i]),
+                     folder ? " (folder and everything in it)" : "");
+    }
+    size_t n=strlen(detail);
+    if (files.count>5) SDL_snprintf(detail+n,sizeof detail-n,"\nand %d more",files.count-5);
+    static const char *const buttons[]={"Cancel","Delete"};
+#ifdef _WIN32
+    const char *heading="Move to the Recycle Bin?";
+#else
+    const char *heading="Permanently delete?";
+#endif
+    if (ask(a,heading,detail,buttons,2)==1) run_files(a,&files,x->dir,JOB_DELETE,false);
+    free_files(&files);
+}
+
+// Create a file or folder, or rename the current entry.
+static void finish_file_action(App *a,FileAction action) {
+    Explorer *x=&panel(a)->explorer;
+    const char *name=a->view.entry_name;
+    bool renaming=action==ENTRY_FILE_RENAME;
+    if (renaming && !x->count) { error(a,"Nothing to rename."); return; }
+    if (!entry_name_valid(name)) { error(a,"Enter a valid name in this directory."); return; }
+    const char *oldname=renaming ? visible_entry(x,x->selected).name : NULL;
+    if (renaming && !strcmp(name,oldname)) { a->view.file_action=ENTRY_FILE_IDLE; return; }
+    char *dest=NULL, *source=NULL;
+    if (SDL_asprintf(&dest,"%s%s",x->dir,name)<0 ||
+        (renaming && SDL_asprintf(&source,"%s%s",x->dir,oldname)<0)) {
+        SDL_free(dest);
+        error(a,"Out of memory.");
+        return;
+    }
+    OpenPanel open[MAX_TABS*MAX_PANES];
+    FileList files={.paths=&source,.count=1};
+    int affected=renaming ? find_open(a,&files,open) : 0;
+    char *unchanged=NULL;
+    bool ok=change_entry(action,source,dest);
+    if (!ok) error(a,SDL_GetError());
+    follow_files(a,open,affected,ok ? &dest : &unchanged,x->dir);
+    if (ok) {
+        a->view.file_action=ENTRY_FILE_IDLE;
+        refresh_explorers(a);
+        select_name(x,name);
     }
     SDL_free(dest);
     SDL_free(source);
-    return;
-failed:
-    error(a,SDL_GetError());
-    for (int i=0;i<count;i++) SDL_free(replacement[i]);
-    SDL_free(dest);
-    SDL_free(source);
+}
+
+static char *file_part(char *path) {
+    char *name=path;
+    for (char *p=path;*p;p++) if (*p=='/' || *p=='\\') name=p+1;
+    return name;
+}
+
+static void open_prompt(View *v,FileAction action,const char *text) {
+    SDL_strlcpy(v->entry_name,text,sizeof v->entry_name);
+    v->entry_cursor=v->entry_anchor=strlen(v->entry_name);
+    v->file_action=action;
+}
+
+// Select the final name without its extension, so typing replaces only that part.
+static void select_stem(View *v,bool folder) {
+    char *name=file_part(v->entry_name), *dot=strrchr(name,'.');
+    v->entry_anchor=(size_t)(name-v->entry_name);
+    v->entry_cursor=!folder && dot && dot!=name ? (size_t)(dot-v->entry_name) : strlen(v->entry_name);
+}
+
+static void replace_name(View *v,size_t first,size_t last,const char *text) {
+    size_t n=strlen(text);
+    char *at=v->entry_name+first;
+    memmove(at+n,v->entry_name+last,strlen(v->entry_name+last)+1);
+    memcpy(at,text,n);
+    v->entry_cursor=v->entry_anchor=first+n;
 }
 
 static void filename_key(App *a,const char *text,Command cmd) {
     View *v=&a->view;
     Explorer *x=&panel(a)->explorer;
     bool filtering=v->file_action==ENTRY_FILTER;
-    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE;
-    size_t len=strlen(v->entry_name);
+    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE;
+    const char *name=v->entry_name;
+    size_t len=strlen(name);
+    size_t lo=SDL_min(v->entry_cursor,v->entry_anchor), hi=SDL_max(v->entry_cursor,v->entry_anchor);
+    size_t before=lo, after=hi;
+    if (before) do { before--; } while (before && (name[before]&0xc0)==0x80);
+    if (after<len) do { after++; } while ((name[after]&0xc0)==0x80);
     if (text) {
         size_t capacity=filtering ? sizeof x->filter : sizeof v->entry_name;
-        if (strlen(text)>=capacity-len) return;
-        strcpy(v->entry_name+len,text);
-    } else if (cmd==ESCAPE) {
+        if (strlen(text)>=capacity-(len-(hi-lo))) return;
+        replace_name(v,lo,hi,text);
+    } else switch (cmd) {
+    case ESCAPE:
         if (filtering) filter_entries(x,x->filter);
         v->file_action=ENTRY_FILE_IDLE;
         return;
-    } else if (cmd==ACCEPT) {
+    case ACCEPT:
         if (filtering) {
             SDL_strlcpy(x->filter,v->entry_name,sizeof x->filter);
             v->file_action=ENTRY_FILE_IDLE;
         } else if (choosing) finish_path(a);
         else finish_file_action(a,v->file_action);
         return;
-    } else if (cmd==TAB_CHAR && choosing) {
-        complete_path(v);
+    case TAB_CHAR:
+        if (choosing) complete_path(v);
         return;
-    } else if (cmd==ERASE && len) {
-        do { len--; } while (len && (v->entry_name[len]&0xc0)==0x80);
-        v->entry_name[len]=0;
-    } else if (cmd==PASTE) {
+    // Moving off a selection first collapses it to that side.
+    case MOVE_LEFT: v->entry_cursor=v->entry_anchor=lo<hi ? lo : before; return;
+    case MOVE_RIGHT: v->entry_cursor=v->entry_anchor=lo<hi ? hi : after; return;
+    case START: v->entry_cursor=v->entry_anchor=0; return;
+    case FINISH: v->entry_cursor=v->entry_anchor=len; return;
+    case ERASE: replace_name(v,lo<hi ? lo : before,hi,""); break;
+    case REMOVE_NEXT: replace_name(v,lo,lo<hi ? hi : after,""); break;
+    case PASTE: {
         char *clip=SDL_GetClipboardText();
         if (clip) {
             clip[strcspn(clip,"\r\n")]=0;
-            filename_key(a,clip,NONE);
+            if (*clip) filename_key(a,clip,NONE);
             SDL_free(clip);
         }
         return;
-    } else return;
+    }
+    default: return;
+    }
     if (filtering) filter_entries(x,v->entry_name);
 }
+
 static char *resolve_path(const char *path) {
     if (path[0]=='~' && (!path[1] || path[1]=='/' || path[1]=='\\')) {
         const char *home=SDL_GetUserFolder(SDL_FOLDER_HOME);
@@ -622,19 +932,15 @@ static char *resolve_path(const char *path) {
     return SDL_strdup(path);
 }
 
-static char *file_part(char *path) {
-    char *name=path;
-    for (char *p=path;*p;p++) if (*p=='/' || *p=='\\') name=p+1;
-    return name;
-}
-
 static void prompt_path(App *a,FileAction action) {
     View *v=&a->view;
     Panel *p=panel(a);
     const char *seed=p->kind==PANEL_EXPLORER ? p->explorer.dir : p->path ? p->path : "";
-    SDL_strlcpy(v->entry_name,seed,sizeof v->entry_name);
-    if (action==ENTRY_OPEN) *file_part(v->entry_name)=0;
-    v->file_action=action;
+    open_prompt(v,action,seed);
+    if (action==ENTRY_OPEN) {
+        *file_part(v->entry_name)=0;
+        v->entry_cursor=v->entry_anchor=strlen(v->entry_name);
+    } else select_stem(v,false);
 }
 
 // Extend the typed name to the longest prefix shared by all matches.
@@ -670,14 +976,52 @@ static void complete_path(View *v) {
             memcpy(name,match,common);
             if (found==1 && folder) name[common++]='/';
             name[common]=0;
+            v->entry_cursor=v->entry_anchor=before+common;
         }
     }
     clear_explorer(&list);
 }
 
+// Offer another explorer's folder in this tab as the destination, if there is one.
+static void prompt_move(App *a) {
+    Explorer *x=&panel(a)->explorer;
+    Page *pg=page(a);
+    const char *seed=x->dir;
+    if (!x->count) { error(a,"Nothing to move."); return; }
+    for (int i=0;i<pg->layout.count;i++) {
+        Panel *p=&pg->panels[i];
+        if (p->kind==PANEL_EXPLORER && strcmp(p->explorer.dir,x->dir)) { seed=p->explorer.dir; break; }
+    }
+    open_prompt(&a->view,ENTRY_MOVE,seed);
+}
+
+static void finish_move(App *a) {
+    View *v=&a->view;
+    Explorer *x=&panel(a)->explorer;
+    char *path=resolve_path(v->entry_name), *dir=NULL;
+    SDL_PathInfo info;
+    if (path && *path) {
+        bool relative=path[0]!='/' && path[0]!='\\' && path[1]!=':';
+        char last=path[strlen(path)-1];
+        SDL_asprintf(&dir,"%s%s%s",relative ? x->dir : "",path,last=='/' || last=='\\' ? "" : "/");
+    }
+    FileList files={0};
+    if (!dir || !SDL_GetPathInfo(dir,&info) || info.type!=SDL_PATHTYPE_DIRECTORY)
+        error(a,"That folder does not exist.");
+    else if (chosen_files(x,&files)) {
+        files.cut=true;
+        v->file_action=ENTRY_FILE_IDLE;
+        transfer_files(a,&files,dir);
+    }
+    free_files(&files);
+    SDL_free(path);
+    SDL_free(dir);
+}
+
 static void finish_path(App *a) {
     View *v=&a->view;
     if (!*v->entry_name) return;
+    if (v->file_action==ENTRY_MOVE) { finish_move(a); return; }
     char *path=resolve_path(v->entry_name);
     if (!path) { error(a,"Out of memory."); return; }
     bool done=false;
@@ -716,7 +1060,7 @@ static void explorer_command(App *a,Command cmd,unsigned count) {
     Tab *t=&page(a)->layout;
     OpenTarget target=cmd==ACCEPT_RIGHT ? OPEN_RIGHT : cmd==ACCEPT_TAB ? OPEN_TAB : OPEN_HERE;
     char *path=explorer_action(&panel(a)->explorer,cmd,count,
-                               visible_rows(&a->view,t->boxes[t->focus]));
+                               explorer_rows(&a->view,t->boxes[t->focus]));
     if (path) { open_target(a,path,target); SDL_free(path); }
 }
 static void dispatch(App *a, const char *name, bool printable) {
@@ -769,9 +1113,15 @@ static void dispatch(App *a, const char *name, bool printable) {
         shell_input(shell,text,cmd);
         return;
     }
-    if (cmd==COPY_OS) {
-        if (scope==S_FILE) copy_editor(m,e);
-        else if (scope==S_TERMINAL) terminal_copy(old->terminal);
+    if (scope==S_FILE && (cmd==COPY_OS || cmd==CUT_OS)) { copy_editor(a,cmd==CUT_OS); return; }
+    if (scope==S_TERMINAL && (cmd==COPY_OS || cmd==CUT_OS)) {
+        // Terminal output cannot be removed, so cut copies it.
+        SDL_strlcpy(a->view.hint,terminal_copy(old->terminal) ? "Selection copied" :
+                    "Drag over some text to select it first",sizeof a->view.hint);
+        return;
+    }
+    if (scope==S_TERMINAL && shell->visible && !strcmp(token,"Escape")) {
+        shell->visible=false;
         return;
     }
     if (scope==S_TERMINAL && (cmd==NONE || cmd==TERM_ENTER || cmd==PASTE)) {
@@ -780,7 +1130,11 @@ static void dispatch(App *a, const char *name, bool printable) {
             Terminal *next=terminal_open(term->cols,term->rows);
             if (next) { terminal_close(term); old->terminal=next; }
             else error(a,SDL_GetError());
-        } else if (cmd==PASTE) terminal_paste(term);
+        } else if (cmd==PASTE) {
+            char *clip=clipboard_text(true);
+            if (clip) terminal_paste(term,clip);
+            SDL_free(clip);
+        }
         else if (cmd==TERM_ENTER) terminal_input(term,"Return",false);
         else terminal_input(term,name,printable);
         return;
@@ -807,11 +1161,18 @@ static void dispatch(App *a, const char *name, bool printable) {
         case CREATE_FOLDER: action=ENTRY_FOLDER_CREATE; break;
         case RENAME_ENTRY: action=ENTRY_FILE_RENAME; break;
         case FILTER_DIR: action=ENTRY_FILTER; break;
-        case DELETE_ENTRY: finish_file_action(a,ENTRY_FILE_DELETE); return;
+        case DELETE_ENTRY: delete_files(a); return;
+        case COPY_FILES: case CUT: case COPY_OS: case CUT_OS: case COPY_PATH: take_files(a,cmd); return;
+        case PUT_FILES: case PASTE: paste_files(a,cmd==PASTE); return;
+        case MOVE_TO: prompt_move(a); return;
         case CLEAR_FILTER:
-            x->filter[0]=0;
-            filter_entries(x,"");
-            shell->visible=false;
+            // Undo one thing at a time: the selection, then the filter, then a cut.
+            if (shell->visible) shell->visible=false;
+            else if (x->range || chosen_count(x)) clear_marks(x);
+            else if (*x->filter) {
+                x->filter[0]=0;
+                filter_entries(x,"");
+            } else if (a->view.clip.cut) free_files(&a->view.clip);
             return;
         case CHAR_F: case CHAR_BACK:
             m->count=count;
@@ -822,18 +1183,19 @@ static void dispatch(App *a, const char *name, bool printable) {
             return;
         case ACCEPT: case ACCEPT_RIGHT: case ACCEPT_TAB: case MOVE_UP: case MOVE_DOWN:
         case FIRST_LINE: case LAST_LINE: case HALF_DOWN: case HALF_UP:
-        case PARENT_DIR: case REFRESH_DIR:
+        case PARENT_DIR: case REFRESH_DIR: case SORT_DIR: case TOGGLE_HIDDEN: case SELECT_CHAR:
+        case MARK_ENTRY: case MARK_ALL: case EXTEND_UP: case EXTEND_DOWN:
             explorer_command(a,cmd,count);
             return;
         default: break;
         }
         if (action) {
-            if (action==ENTRY_FILE_RENAME && (!x->count || visible_entry(x,x->selected).directory)) {
-                error(a,"Select a file to rename.");
-                return;
-            }
-            a->view.file_action=action;
-            SDL_strlcpy(a->view.entry_name,action==ENTRY_FILTER ? x->filter : "",sizeof a->view.entry_name);
+            if (action==ENTRY_FILE_RENAME) {
+                if (!x->count) { error(a,"Nothing to rename."); return; }
+                Entry item=visible_entry(x,x->selected);
+                open_prompt(&a->view,action,item.name);
+                select_stem(&a->view,item.directory);
+            } else open_prompt(&a->view,action,action==ENTRY_FILTER ? x->filter : "");
             return;
         }
     }
@@ -843,6 +1205,7 @@ static void dispatch(App *a, const char *name, bool printable) {
         case MOVE_RIGHT: old->image.pan_x+=48; return;
         case MOVE_UP: old->image.pan_y-=48; return;
         case MOVE_DOWN: old->image.pan_y+=48; return;
+        case COPY_FILES: case CUT: case COPY_OS: case CUT_OS: case COPY_PATH: take_files(a,cmd); return;
         case SAVE_FILE: case SAVE_AS: case PASTE: case HALF_DOWN: case HALF_UP:
         case FIND_TEXT: case FIND_NEXT: case FIND_PREV: return;
         default: if (cmd<COMMAND_LINE) return;
@@ -877,6 +1240,8 @@ static void dispatch(App *a, const char *name, bool printable) {
             shell->visible=false;
             shell->editing=true;
             shell->command[0]=0;
+            // Commands typed in an explorer run in the folder on show.
+            SDL_strlcpy(shell->dir,old->kind==PANEL_EXPLORER ? old->explorer.dir : "",sizeof shell->dir);
         }
         break;
     case OPEN_FILE: prompt_path(a,ENTRY_OPEN); return;
@@ -885,7 +1250,7 @@ static void dispatch(App *a, const char *name, bool printable) {
         else prompt_path(a,ENTRY_SAVE);
         return;
     case PASTE: {
-        char *clip=SDL_GetClipboardText();
+        char *clip=clipboard_text(false);
         if (clip && *clip) {
             size_t lo,hi;
             selection(m,e,&lo,&hi);
@@ -919,7 +1284,7 @@ static void dispatch(App *a, const char *name, bool printable) {
             error(a,"No space for another pane.");
             return;
         }
-        if (!start_panel(&page(a)->panels[t->count],cmd)) {
+        if (!start_panel(&page(a)->panels[t->count],cmd,old)) {
             error(a,SDL_GetError());
             return;
         }
@@ -990,7 +1355,7 @@ static void key(App *a, SDL_KeyboardEvent k) {
 
 static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     View *v=&a->view;
-    v->notice[0]=0;
+    v->notice[0]=v->hint[0]=0;
     if (v->file_action || v->search.mode || a->pointer_button) return;
     SDL_Keymod mods=SDL_GetModState();
     char token[48];
@@ -1000,7 +1365,8 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
                  mods & SDL_KMOD_SHIFT ? "Shift+" : "",(unsigned)button.button);
     Scope scope=input_scope(v,panel(a)->kind);
     Command click=lookup(&a->map,scope,input_mode(v,scope),token);
-    if (click!=POINTER_SELECT && click!=POINTER_MOVE) {
+    bool toggling=click==POINTER_TOGGLE, extending=click==POINTER_RANGE;
+    if (click!=POINTER_SELECT && click!=POINTER_MOVE && !toggling && !extending) {
         if (click!=NONE) dispatch(a,token,false);
         return;
     }
@@ -1024,8 +1390,24 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     if (item->kind==PANEL_EDITOR) normalize(&v->modal,&item->editor);
     if (item->kind==PANEL_EXPLORER && !v->dragging) {
         int entry=entry_at(v,button.x,button.y);
+        Explorer *x=&item->explorer;
+        if (entry>=0 && extending) {
+            if (!x->range) x->range=x->selected+1;
+            x->selected=entry;
+            return;
+        }
+        if (entry>=0 && toggling) {
+            // The first Ctrl+click also keeps the entry that was already current.
+            if (item==before && !chosen_count(x)) x->entries[x->visible[x->selected]].marked=x->selected!=entry;
+            commit_range(x);
+            Entry *clicked=&x->entries[x->visible[entry]];
+            clicked->marked=!clicked->marked;
+            x->selected=entry;
+            return;
+        }
+        if (button.clicks<2) clear_marks(x);
         if (entry<0) return;
-        item->explorer.selected=entry;
+        x->selected=entry;
         if (button.clicks%2==0) explorer_command(a,ACCEPT,0);
     }
 }
@@ -1080,7 +1462,7 @@ int main(int argc, char **argv) {
             if (confirm_quit(&a)) running=false;
             break;
         case SDL_EVENT_KEY_DOWN:
-            a.view.notice[0]=0;
+            a.view.notice[0]=a.view.hint[0]=0;
             a.view.moving=a.view.drop=0;
             key(&a,event.key);
             break;
@@ -1109,6 +1491,11 @@ int main(int argc, char **argv) {
                 panel(&a)->terminal->dragging)) continue;
             pointer(&a.view,event.motion.x,event.motion.y,false);
             break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            // Show changes made in other programs.
+            if (a.view.file_action) continue;
+            refresh_explorers(&a);
+            break;
         case SDL_EVENT_WINDOW_EXPOSED: case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: break;
         default: continue;
@@ -1117,6 +1504,7 @@ int main(int argc, char **argv) {
     }
     search_reset(&a.view.search);
     shell_destroy(&a.view.shell);
+    free_files(&a.view.clip);
     for (int i=0; i<a.ws.count; i++) destroy_page(&a.ws.pages[i]);
     if (a.view.ui_font) TTF_CloseFont(a.view.ui_font);
     TTF_CloseFont(a.view.font);

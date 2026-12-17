@@ -31,11 +31,12 @@ void shell_start(Shell *s) {
     STARTUPINFOW start={0};
     PROCESS_INFORMATION proc={0};
     HANDLE read_end=NULL,write_end=NULL,input=INVALID_HANDLE_VALUE;
-    wchar_t exe[MAX_PATH],command[8192],text[4096];
+    wchar_t exe[MAX_PATH],command[8192],text[4096],dir[1024];
     UINT n=GetSystemDirectoryW(exe,MAX_PATH);
     if (!n || n+9>=MAX_PATH) goto finish;
     wcscat(exe,L"\\cmd.exe");
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s->command,-1,text,4096)) goto finish;
+    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s->command,-1,text,4096) ||
+        !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s->dir,-1,dir,1024)) goto finish;
     swprintf(command,8192,L"cmd.exe /d /s /c \"%ls\"",text);
     if (!CreatePipe(&read_end,&write_end,&security,0)) goto finish;
     if (!SetHandleInformation(read_end,HANDLE_FLAG_INHERIT,0)) goto finish;
@@ -46,7 +47,8 @@ void shell_start(Shell *s) {
     start.dwFlags=STARTF_USESTDHANDLES;
     start.hStdInput=input;
     start.hStdOutput=start.hStdError=write_end;
-    if (CreateProcessW(exe,command,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,NULL,&start,&proc)) {
+    if (CreateProcessW(exe,command,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,
+                       *dir ? dir : NULL,&start,&proc)) {
         CloseHandle(proc.hThread);
         s->process=proc.hProcess;
         s->pipe=read_end;
@@ -95,6 +97,7 @@ void shell_start(Shell *s) {
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,SDL_PROCESS_STDIO_NULL);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,SDL_PROCESS_STDIO_APP);
     SDL_SetBooleanProperty(props,SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN,true);
+    if (*s->dir) SDL_SetStringProperty(props,SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,s->dir);
     s->used=0;
     s->output[0]=0;
     s->visible=true;

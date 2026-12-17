@@ -2,19 +2,42 @@
 #include <SDL3/SDL.h>
 #include "../engine/modal.h"
 
-typedef struct { char *name; bool directory; } Entry;
+typedef struct {
+    char *name;
+    bool directory, marked;
+    Uint64 size;
+    SDL_Time modified;
+} Entry;
+typedef enum { SORT_NAME, SORT_MODIFIED, SORT_SIZE, SORT_COUNT } SortMode;
 typedef struct {
     char *dir;
     Entry *entries;
     int *visible;
     int count, total, capacity, selected, top;
+    int range; /* one past the visible row where a range selection began, or zero */
+    SortMode sort;
+    bool hide_dots;
     char filter[256];
 } Explorer;
 
 typedef enum {
     ENTRY_FILE_IDLE, ENTRY_FILE_CREATE, ENTRY_FOLDER_CREATE, ENTRY_FILE_RENAME,
-    ENTRY_FILE_DELETE, ENTRY_FILTER, ENTRY_OPEN, ENTRY_SAVE
+    ENTRY_FILE_DELETE, ENTRY_FILTER, ENTRY_OPEN, ENTRY_SAVE, ENTRY_MOVE
 } FileAction;
+
+typedef struct { char **paths; int count; bool cut; } FileList;
+
+// A copy, move or delete that runs on its own thread.
+typedef enum { JOB_COPY, JOB_MOVE, JOB_DELETE } JobKind;
+typedef struct {
+    JobKind kind;
+    bool replace;       /* otherwise a clashing name gets a number */
+    const FileList *files;
+    const char *dir;    /* destination, ending in a slash */
+    char **results;     /* new path of each finished item, NULL when untouched */
+    char error[512];
+    SDL_AtomicInt cancel, progress, done;
+} FileJob;
 
 bool browse(Explorer *x, const char *path);
 void clear_explorer(Explorer *x);
@@ -24,3 +47,18 @@ void filter_entries(Explorer *x,const char *query);
 Entry visible_entry(const Explorer *x,int index);
 bool change_entry(FileAction action,const char *oldpath,const char *path);
 bool same_path(const char *first,const char *second);
+char *path_below(const char *folder,const char *path);
+
+const char *base_name(const char *path);
+bool path_exists(const char *path);
+bool entry_chosen(const Explorer *x,int index);
+int chosen_count(const Explorer *x);
+void commit_range(Explorer *x);
+void clear_marks(Explorer *x);
+void select_name(Explorer *x,const char *name);
+bool chosen_files(const Explorer *x,FileList *out);
+void free_files(FileList *files);
+int SDLCALL run_file_job(void *job);
+bool files_to_os(const FileList *files);
+bool files_from_os(FileList *out);
+void clear_os_files(void);

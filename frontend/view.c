@@ -1,18 +1,23 @@
 #include "view.h"
 #include <string.h>
 
-enum { PAD=8, PANE_PAD=6, MARGIN=4, PANE_GAP=2, TAB_GAP=4, RADIUS=9 };
+enum { PAD=14, PANE_PAD=14, MARGIN=4, RADIUS=10 };
 
 static Rect inset(Rect box, int padding) {
     return (Rect){box.x+padding,box.y+padding,box.w-2*padding,box.h-2*padding};
 }
 
-static Rect pane_frame(Rect box) {
-    return inset(box,PANE_GAP);
+// A lone pane is already named by its tab, so only split panes need a title.
+static int heading_height(const View *v, Rect box) {
+    const Page *page=&v->workspace->pages[v->workspace->active];
+    return page->layout.count>1 && box.h>=v->bar+2*PANE_PAD+v->height ? v->bar-8 : 0;
 }
 
-static Rect pane_content(Rect box) {
-    return inset(pane_frame(box),PANE_PAD);
+static Rect pane_content(const View *v, Rect box) {
+    int heading=heading_height(v,box);
+    box.y+=heading;
+    box.h-=heading;
+    return inset(box,PANE_PAD);
 }
 
 static unsigned tint(const View *v,ThemeRole role) {
@@ -63,7 +68,7 @@ bool set_font(View *v,const char *path,int size) {
     v->size=size;
     v->cell=cell;
     v->height=TTF_GetFontLineSkip(font)+4;
-    v->bar=SDL_max(36,SDL_max(height,TTF_GetFontHeight(font))+14);
+    v->bar=SDL_max(32,SDL_max(height,TTF_GetFontHeight(font))+10);
     return true;
 }
 
@@ -95,20 +100,53 @@ static void rounded(View *v, Rect box, int radius, unsigned color) {
         return;
     }
     fill(v,(Rect){box.x,box.y+radius,box.w,box.h-2*radius},color);
+    // Blend the pixel at each end of a corner row, so curves look smooth.
     SDL_Color c=rgb(color);
-    SDL_SetRenderDrawColor(v->renderer,c.r,c.g,c.b,255);
+    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_BLEND);
     for (int y=0;y<radius;y++) {
         float dy=radius-y-0.5f;
         float edge=radius-SDL_sqrtf(radius*radius-dy*dy);
-        SDL_FRect ends[]={
-            {box.x+edge,box.y+y,box.w-2*edge,1},
-            {box.x+edge,box.y+box.h-y-1,box.w-2*edge,1}
-        };
-        SDL_RenderFillRects(v->renderer,ends,SDL_arraysize(ends));
+        int whole=(int)edge+1;
+        int rows[]={box.y+y,box.y+box.h-y-1};
+        for (int i=0;i<2;i++) {
+            SDL_FRect middle={box.x+whole,rows[i],box.w-2*whole,1};
+            SDL_FRect ends[]={{box.x+whole-1,rows[i],1,1},{box.x+box.w-whole,rows[i],1,1}};
+            SDL_SetRenderDrawColor(v->renderer,c.r,c.g,c.b,255);
+            SDL_RenderFillRect(v->renderer,&middle);
+            SDL_SetRenderDrawColor(v->renderer,c.r,c.g,c.b,(Uint8)(255*(whole-edge)));
+            SDL_RenderFillRects(v->renderer,ends,2);
+        }
     }
+    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_NONE);
+}
+
+// The whole interface is the base color with a little purple mixed in.
+static unsigned veil(const View *v, int amount) {
+    return mix(tint(v,THEME_BASE),tint(v,THEME_IRIS),amount);
+}
+
+// A thin line that fades out towards both ends.
+static void soft_line(View *v, Rect line) {
+    bool tall=line.h>line.w;
+    int length=tall ? line.h : line.w, fade=SDL_min(length/3,90);
+    if (length<=0) return;
+    for (int i=0;i<fade;i++) {
+        unsigned color=veil(v,11*i/fade);
+        if (tall) {
+            fill(v,(Rect){line.x,line.y+i,1,1},color);
+            fill(v,(Rect){line.x,line.y+length-1-i,1,1},color);
+        } else {
+            fill(v,(Rect){line.x+i,line.y,1,1},color);
+            fill(v,(Rect){line.x+length-1-i,line.y,1,1},color);
+        }
+    }
+    if (tall) fill(v,(Rect){line.x,line.y+fade,1,length-2*fade},veil(v,11));
+    else fill(v,(Rect){line.x+fade,line.y,length-2*fade,1},veil(v,11));
 }
 
 static void card(View *v, Rect box, unsigned background, unsigned border) {
+    // A short offset shadow separates floating surfaces from the text beneath.
+    rounded(v,(Rect){box.x+1,box.y+3,box.w,box.h},RADIUS,mix(tint(v,THEME_BASE),0,35));
     rounded(v,box,RADIUS,border);
     rounded(v,inset(box,1),RADIUS-1,background);
 }
@@ -137,10 +175,14 @@ static TTF_Font *ui_font(View *v) {
     return v->ui_font ? v->ui_font : v->font;
 }
 
-static int text_width(TTF_Font *font, const char *text) {
+static int span_width(TTF_Font *font, const char *text, size_t n) {
     int width=0;
-    if (*text) TTF_GetStringSize(font,text,0,&width,NULL);
+    if (n) TTF_GetStringSize(font,text,n,&width,NULL);
     return width;
+}
+
+static int text_width(TTF_Font *font, const char *text) {
+    return span_width(font,text,strlen(text));
 }
 
 static void ui_label(View *v, int x, Rect row, const char *text, unsigned color) {
@@ -149,11 +191,11 @@ static void ui_label(View *v, int x, Rect row, const char *text, unsigned color)
 }
 
 static unsigned border_color(View *v) {
-    return mix(tint(v,THEME_SURFACE),tint(v,THEME_DIVIDER),56);
+    return veil(v,22);
 }
 
 int visible_rows(View *v, Rect box) {
-    return SDL_max(1,pane_content(box).h/v->height);
+    return SDL_max(1,pane_content(v,box).h/v->height);
 }
 
 // Highlight only visible rows. Token boundaries use byte offsets into the document.
@@ -227,9 +269,8 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
         hi=lo+strlen(query);
     }
     int rows=visible_rows(v,box);
-    Rect content=pane_content(box);
-    Rect clip=pane_frame(box);
-    clip_to(v,inset(clip,4));
+    Rect content=pane_content(v,box);
+    clip_to(v,(Rect){box.x,content.y-2,box.w,content.h+2});
     size_t cols=SDL_max(1,content.w/v->cell);
     reveal_cursor(d,p,rows,cols);
     size_t col = column(d,p->cursor);
@@ -240,7 +281,7 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
         int x=content.x;
         size_t end = line_end(d,start);
         if (active && start == line)
-            rounded(v,(Rect){clip.x+5,y-2,clip.w-10,v->height},5,tint(v,THEME_LINE));
+            rounded(v,(Rect){x-8,y-2,content.w+16,v->height},6,veil(v,5));
         if (active && hi>lo && hi>start && lo<=end) {
             size_t a=lo<=start ? 0 : column(d,lo);
             size_t b=hi>end ? column(d,end)+1 : column(d,hi);
@@ -299,7 +340,7 @@ static void prompt(View *v, int w, int h) {
     int panel_height=v->bar+rows*v->height+(rows ? 8 : 0);
     Rect box={(w-width)/2,h-v->bar-MARGIN-panel_height,width,panel_height};
     Rect header={box.x+PAD,box.y+panel_height-v->bar,box.w-2*PAD,v->bar};
-    card(v,box,tint(v,THEME_SURFACE),border_color(v));
+    card(v,box,veil(v,9),border_color(v));
     clip_to(v,inset(box,5));
     for (int row=rows-1;row>=0;row--) {
         int y=box.y+8+(rows-1-row)*v->height;
@@ -331,14 +372,14 @@ static void prompt(View *v, int w, int h) {
 static void draw_search(View *v, int w, int h) {
     Search *s=&v->search;
     int total=SDL_GetAtomicInt(&s->count);
-    int row_height=v->height+4;
+    int row_height=v->height+8;
     int capacity=SDL_clamp((h-2*v->bar-4*MARGIN)/row_height,0,10);
     int rows=SDL_min(total,capacity);
     int first=SDL_max(0,s->selected-rows+1);
     int width=SDL_min(w-4*MARGIN,680);
     Rect box={(w-width)/2,v->bar+2*MARGIN,width,v->bar+rows*row_height+(rows ? MARGIN : 0)};
     Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
-    card(v,box,tint(v,THEME_SURFACE),border_color(v));
+    card(v,box,veil(v,9),border_color(v));
     char status[64]="";
     if (s->mode==FIND_TEXT) {
         if (*s->query && !s->found) SDL_strlcpy(status,"No match",sizeof status);
@@ -359,7 +400,7 @@ static void draw_search(View *v, int w, int h) {
     ui_label(v,header.x,header,prefix,rose);
     ui_label(v,status_x,header,status,subtle);
     Rect field={left,header.y+6,status_x-left-8,header.h-12};
-    rounded(v,field,6,tint(v,THEME_BASE));
+    fill(v,(Rect){left-PAD/2,field.y+3,1,field.h-6},border_color(v));
     Rect input={field.x+6,field.y+1,field.w-12,field.h-2};
     clip_to(v,input);
     int query_width=text_width(v->font,s->query);
@@ -372,12 +413,25 @@ static void draw_search(View *v, int w, int h) {
     Rect result={box.x+6,header.y+header.h+4,box.w-12,row_height};
     for (int i=first;i<first+rows;i++,result.y+=row_height) {
         Match *row=&s->hits[i];
-        char description[1024];
-        if (row->line) SDL_snprintf(description,sizeof description,"%s:%d   %s",row->path,row->line,row->excerpt);
-        else SDL_strlcpy(description,row->path,sizeof description);
-        if (i==s->selected) rounded(v,result,6,tint(v,THEME_SELECTION));
+        const char *name=row->path;
+        for (const char *p=row->path;*p;p++)
+            if (*p=='/' || *p=='\\') name=p+1;
+        char title[1024];
+        if (row->line) SDL_snprintf(title,sizeof title,"%s:%d",name,row->line);
+        else SDL_strlcpy(title,name,sizeof title);
+        if (i==s->selected) {
+            rounded(v,result,6,veil(v,20));
+        }
         clip_to(v,(Rect){header.x,result.y,header.w,result.h});
-        ui_label(v,header.x,result,description,text);
+        ui_label(v,header.x,result,title,text);
+        int detail_x=header.x+text_width(font,title)+PAD;
+        if (row->line) {
+            ui_label(v,detail_x,result,row->excerpt,subtle);
+            detail_x+=text_width(font,row->excerpt)+PAD;
+        }
+        if (name!=row->path)
+            text_at(v,font,detail_x,result.y+(result.h-TTF_GetFontHeight(font))/2,
+                    row->path,(size_t)(name-row->path),subtle);
         // Clear the clip so the next row's highlight is not cut off.
         SDL_SetRenderClipRect(v->renderer,NULL);
     }
@@ -397,7 +451,7 @@ static unsigned terminal_color(View *v,Terminal *t,VTermColor c) {
 }
 
 static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
-    Rect content=pane_content(box);
+    Rect content=pane_content(v,box);
     int cols=SDL_max(2,content.w/v->cell);
     terminal_size(t,cols,visible_rows(v,box));
     VTermPos caret;
@@ -445,12 +499,12 @@ static float image_scale(const ImageView *image, Rect content) {
     return SDL_min(1.0f,SDL_min(horizontal,vertical));
 }
 
-void zoom_image(ImageView *image, Rect box, Command cmd) {
+void zoom_image(View *v, ImageView *image, Rect box, Command cmd) {
     if (cmd==ZOOM_RESET) {
         image->scale=image->pan_x=image->pan_y=0;
         return;
     }
-    Rect content=pane_content(box);
+    Rect content=pane_content(v,box);
     if (content.w<=0 || content.h<=0) return;
     float previous=image_scale(image,content);
     float step=cmd==ZOOM_IN ? 1.25f : 0.8f;
@@ -461,7 +515,7 @@ void zoom_image(ImageView *image, Rect box, Command cmd) {
 }
 
 static void draw_image(View *v, ImageView *image, Rect box) {
-    Rect content=pane_content(box);
+    Rect content=pane_content(v,box);
     if (content.w<=0 || content.h<=0) return;
     float scale=image_scale(image,content);
     float w=image->texture->w*scale, h=image->texture->h*scale;
@@ -476,37 +530,134 @@ static void draw_image(View *v, ImageView *image, Rect box) {
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
-static void draw_tool(View *v,Panel *p,Rect box,bool active) {
-    Rect frame=pane_frame(box);
-    Rect content=pane_content(box);
-    clip_to(v,inset(frame,4));
-    int x=content.x, y=content.y;
-    int rows=visible_rows(v,box);
-    if (p->kind==PANEL_EXPLORER) {
-        Explorer *dir=&p->explorer;
-        if (*dir->filter || (active && v->file_action==ENTRY_FILTER)) {
-            char status[340];
-            const char *query=active && v->file_action==ENTRY_FILTER ? v->entry_name : dir->filter;
-            SDL_snprintf(status,sizeof status,"%d/%d   %s",dir->count,dir->total,query);
-            ui_label(v,x,(Rect){x,y,content.w,v->height},status,tint(v,THEME_ROSE));
-            rows=SDL_max(0,rows-1);
-            y+=v->height;
+// Explorer rows are a little taller than text.
+static int explorer_height(const View *v) { return v->height+4; }
+
+int explorer_rows(View *v, Rect box) {
+    return SDL_max(1,pane_content(v,box).h/explorer_height(v));
+}
+
+static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color) {
+    TTF_Font *font=ui_font(v);
+    if (limit<=0) return;
+    if (text_width(font,text)<=limit) { ui_label(v,x,row,text,color); return; }
+    int measured=0;
+    size_t shown=0;
+    TTF_MeasureString(font,text,strlen(text),SDL_max(1,limit-text_width(font,"…")),&measured,&shown);
+    text_at(v,font,x,row.y+(row.h-TTF_GetFontHeight(font))/2,text,shown,color);
+    ui_label(v,x+measured,row,"…",color);
+}
+
+static void right_label(View *v, int right, Rect row, const char *text, unsigned color) {
+    ui_label(v,right-text_width(ui_font(v),text),row,text,color);
+}
+
+static void size_text(char *out, size_t n, Uint64 bytes) {
+    static const char *units[]={"B","KB","MB","GB","TB"};
+    double value=(double)bytes;
+    size_t unit=0;
+    while (value>=1000 && unit+1<SDL_arraysize(units)) { value/=1024; unit++; }
+    SDL_snprintf(out,n,unit && value<9.95 ? "%.1f %s" : "%.0f %s",value,units[unit]);
+}
+
+static void date_text(char *out, size_t n, SDL_Time time) {
+    static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    SDL_DateTime at, now;
+    SDL_Time current=0;
+    *out=0;
+    if (!time || !SDL_TimeToDateTime(time,&at,true)) return;
+    bool recent=SDL_GetCurrentTime(&current) && SDL_TimeToDateTime(current,&now,true) && now.year==at.year;
+    if (recent) SDL_snprintf(out,n,"%d %s %02d:%02d",at.day,months[at.month-1],at.hour,at.minute);
+    else SDL_snprintf(out,n,"%d %s %d",at.day,months[at.month-1],at.year);
+}
+
+static ThemeRole file_role(const char *name) {
+    static const struct { const char *extensions; ThemeRole role; } groups[]={
+        {" c h cpp hpp cc py js ts lua rs go java cs sh bat ps1 html css gala m ",THEME_IRIS},
+        {" png jpg jpeg bmp gif svg webp ico mp4 mov mp3 wav ",THEME_GOLD},
+        {" zip 7z rar gz tar exe msi dll ",THEME_LOVE}
+    };
+    const char *dot=strrchr(name,'.');
+    char word[16];
+    if (!dot || SDL_snprintf(word,sizeof word," %s ",dot+1)>=(int)sizeof word) return THEME_SUBTLE;
+    for (size_t i=0;i<SDL_arraysize(groups);i++)
+        if (SDL_strcasestr(groups[i].extensions,word)) return groups[i].role;
+    return THEME_SUBTLE;
+}
+
+static bool waiting_to_move(const View *v, const char *dir, const char *name) {
+    size_t n=strlen(dir);
+    for (int i=0;v->clip.cut && i<v->clip.count;i++)
+        if (!strncmp(v->clip.paths[i],dir,n) && !strcmp(v->clip.paths[i]+n,name)) return true;
+    return false;
+}
+
+static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
+    TTF_Font *font=ui_font(v);
+    Rect content=pane_content(v,box);
+    int height=explorer_height(v), rows=explorer_rows(v,box);
+    int right=content.x+content.w, x=content.x;
+    unsigned panel=tint(v,THEME_BASE);
+    unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT);
+
+    const char *query=active && v->file_action==ENTRY_FILTER ? v->entry_name : dir->filter;
+    if (dir->selected<dir->top) dir->top=dir->selected;
+    if (dir->selected>=dir->top+rows) dir->top=dir->selected-rows+1;
+    dir->top=SDL_clamp(dir->top,0,SDL_max(0,dir->count-rows));
+    Rect row={box.x,content.y-4,box.w,height};
+    if (!dir->count)
+        ui_label(v,x,row,!dir->total ? "Empty folder" : *query ? "No matches" : "Only hidden files here",subtle);
+
+    int size_width=text_width(font,"999 MB"), date_width=text_width(font,"30 Mmm 00:00");
+    bool sizes=content.w>=22+size_width+14*v->cell;
+    bool dates=content.w>=22+size_width+date_width+20*v->cell;
+    int size_right=right-(dates ? date_width+2*PAD : 0);
+    int name_right=sizes ? size_right-size_width-PAD : right;
+    for (int i=dir->top;i<dir->count && i<dir->top+rows;i++,row.y+=height) {
+        Entry item=visible_entry(dir,i);
+        bool chosen=entry_chosen(dir,i), moving=waiting_to_move(v,dir->dir,item.name);
+        unsigned back=panel;
+        if (chosen) back=veil(v,i==dir->selected ? 32 : 22);
+        else if (i==dir->selected) back=veil(v,active ? 15 : 6);
+        if (back!=panel) rounded(v,(Rect){x-8,row.y+1,content.w+16,row.h-2},6,back);
+        // Files that have been cut stay faded until they are pasted.
+        int fade=moving ? 60 : 0;
+        unsigned ink=mix(tint(v,item.directory ? THEME_FOAM : file_role(item.name)),back,fade);
+        int iy=row.y+(row.h-12)/2;
+        if (item.directory) {
+            fill(v,(Rect){x,iy+1,6,3},ink);
+            fill(v,(Rect){x,iy+4,13,7},ink);
+        } else {
+            fill(v,(Rect){x+2,iy,7,1},ink);
+            fill(v,(Rect){x+8,iy+1,2,2},ink);
+            fill(v,(Rect){x+2,iy,1,12},ink);
+            fill(v,(Rect){x+10,iy+3,1,9},ink);
+            fill(v,(Rect){x+4,iy+6,4,1},ink);
+            fill(v,(Rect){x+2,iy+11,9,1},ink);
         }
-        if (dir->selected<dir->top) dir->top=dir->selected;
-        if (rows && dir->selected>=dir->top+rows) dir->top=dir->selected-rows+1;
-        if (!dir->count) ui_label(v,x,(Rect){x,y,content.w,v->height},dir->total ? "No matches" : "Empty directory",tint(v,THEME_SUBTLE));
-        for (int i=dir->top;i<dir->count && i<dir->top+rows;i++,y+=v->height) {
-            Entry item=visible_entry(dir,i);
-            if (i==dir->selected)
-                rounded(v,(Rect){frame.x+5,y-2,frame.w-10,v->height},5,
-                        tint(v,active ? THEME_SELECTION : THEME_OVERLAY));
-            char text[1024];
-            SDL_snprintf(text,sizeof text,"%s%s",item.name,item.directory ? "/" : "");
-            label(v,x,y,text,strlen(text),item.directory ? tint(v,THEME_FOAM) : tint(v,THEME_TEXT));
+        ellipsized(v,x+22,row,name_right-x-22,item.name,mix(text,back,fade));
+        char detail[32];
+        if (sizes && !item.directory) {
+            size_text(detail,sizeof detail,item.size);
+            right_label(v,size_right,row,detail,mix(subtle,back,fade));
         }
-    } else {
-        draw_terminal(v,p->terminal,box,active);
+        if (dates) {
+            date_text(detail,sizeof detail,item.modified);
+            right_label(v,right,row,detail,mix(subtle,back,fade));
+        }
     }
+    if (dir->count>rows) {
+        int track=rows*height, thumb=SDL_max(16,track*rows/dir->count);
+        int y=content.y-4+(track-thumb)*dir->top/(dir->count-rows);
+        rounded(v,(Rect){box.x+box.w-5,y,3,thumb},1,veil(v,30));
+    }
+}
+
+static void draw_tool(View *v,Panel *p,Rect box,bool active) {
+    Rect content=pane_content(v,box);
+    clip_to(v,(Rect){box.x,content.y-4,box.w,content.h+4});
+    if (p->kind==PANEL_EXPLORER) draw_explorer(v,&p->explorer,box,active);
+    else draw_terminal(v,p->terminal,box,active);
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
@@ -520,19 +671,31 @@ int tab_at(const View *v, float x, float y) {
 
 static const char *panel_name(Panel *panel) {
     if (panel->kind==PANEL_TERMINAL) return "Terminal";
-    if (panel->kind==PANEL_EXPLORER) return "Explorer";
+    if (panel->kind==PANEL_EXPLORER) return base_name(panel->explorer.dir);
     const char *name=panel->path ? panel->path : "Untitled";
     for (const char *p=name;*p;p++)
         if (*p=='/' || *p=='\\') name=p+1;
     return name;
 }
 
+// Just the name, centred, with a dot while there are unsaved changes.
+static void draw_title(View *v, Panel *panel, Rect row, bool active) {
+    TTF_Font *font=ui_font(v);
+    const char *name=panel_name(panel);
+    bool dirty=panel->kind==PANEL_EDITOR && panel->editor.doc.dirty;
+    int room=row.w-2*PANE_PAD-(dirty ? 14 : 0);
+    int width=SDL_min(text_width(font,name),room);
+    int x=row.x+(row.w-width+(dirty ? 14 : 0))/2;
+    unsigned color=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),active ? 64 : 32);
+    if (dirty) rounded(v,(Rect){x-14,row.y+(row.h-6)/2+1,6,6},3,veil(v,62));
+    ellipsized(v,x,row,room,name,color);
+}
+
 static void draw_tabs(View *v, int w) {
     Workspace *ws=v->workspace;
     TTF_Font *font=ui_font(v);
-    int left=MARGIN+PANE_GAP;
-    int available=w-2*left-(ws->count-1)*TAB_GAP;
-    int min_width=SDL_min(78,available/ws->count);
+    int left=6, available=w-2*left;
+    int min_width=SDL_min(84,available/ws->count);
     int extra=available-ws->count*min_width;
     int preferred[MAX_TABS], total=0;
     const char *names[MAX_TABS];
@@ -542,45 +705,33 @@ static void draw_tabs(View *v, int w) {
         for (int j=0;j<page->layout.count;j++)
             if (page->panels[j].kind==PANEL_EDITOR && page->panels[j].editor.doc.dirty) dirty[i]=true;
         names[i]=panel_name(&page->panels[page->layout.focus]);
-        preferred[i]=SDL_clamp(text_width(font,names[i])+42+(dirty[i] ? 10 : 0),78,192)-min_width;
+        preferred[i]=SDL_clamp(text_width(font,names[i])+40+(dirty[i] ? 14 : 0),84,210)-min_width;
         total+=preferred[i];
     }
     int x=left;
     for (int i=0;i<ws->count;i++) {
         int width=min_width+(total>extra ? preferred[i]*extra/total : preferred[i]);
-        Rect tab={x,6,width,v->bar-10};
+        Rect tab={x,0,width,v->bar};
         v->tabs[i]=tab;
-        x+=width+TAB_GAP;
+        x+=width;
         bool active=i==ws->active;
-        if (active) card(v,tab,tint(v,THEME_OVERLAY),border_color(v));
+        if (active) rounded(v,(Rect){tab.x+2,5,tab.w-4,tab.h-10},7,veil(v,8));
+        // A short line sits only between two resting tabs.
+        if (!active && i+1<ws->count && i+1!=ws->active)
+            soft_line(v,(Rect){tab.x+tab.w-1,9,1,tab.h-18});
+        unsigned color=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),active ? 76 : 38);
+        int dot=dirty[i] ? 14 : 0, room=tab.w-24-dot;
         char number[4];
         SDL_snprintf(number,sizeof number,"%d",i+1);
-        int number_width=text_width(font,number);
-        int padding=SDL_min(10,tab.w/5);
-        int right=tab.x+tab.w-padding-(dirty[i] ? 10 : 0);
-        int start=tab.x+padding+number_width+9;
-        const char *name=names[i];
-        int limit=right-start;
-        bool compact=limit<text_width(font,"M")*3;
-        int number_x=compact ? tab.x+(tab.w-number_width-(dirty[i] ? 8 : 0))/2 : tab.x+padding;
-        ui_label(v,number_x,tab,number,tint(v,active ? THEME_ROSE : THEME_SUBTLE));
-        if (!compact) {
-            size_t length=strlen(name), shown=0;
-            unsigned color=tint(v,active ? THEME_TEXT : THEME_SUBTLE);
-            int y=tab.y+(tab.h-TTF_GetFontHeight(font))/2;
-            if (text_width(font,name)<=limit) {
-                text_at(v,font,start,y,name,length,color);
-            } else {
-                const char *ellipsis="…";
-                int ellipsis_width=text_width(font,ellipsis);
-                int measured=0;
-                TTF_MeasureString(font,name,length,limit-ellipsis_width,&measured,&shown);
-                text_at(v,font,start,y,name,shown,color);
-                ui_label(v,start+measured,tab,ellipsis,color);
-            }
-        }
-        if (dirty[i]) rounded(v,(Rect){tab.x+tab.w-padding-5,tab.y+(tab.h-5)/2,5,5},2,tint(v,THEME_ROSE));
+        // Crowded tabs fall back to their number.
+        const char *name=room<text_width(font,"M")*3 ? number : names[i];
+        if (name==number) { dot=0; room=tab.w; }
+        int shown=SDL_min(text_width(font,name),room);
+        int start=tab.x+(tab.w-shown+dot)/2;
+        if (dot) rounded(v,(Rect){start-14,(tab.h-6)/2+1,6,6},3,veil(v,62));
+        ellipsized(v,start,tab,room,name,color);
     }
+    soft_line(v,(Rect){0,v->bar-1,w,1});
 }
 
 static void draw_status(View *v, Panel *panel, int w, int h) {
@@ -588,41 +739,79 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     Modal *m=&v->modal;
     const char *mode=panel->kind==PANEL_EDITOR ? modes[m->mode] : panel_name(panel);
     if (panel->kind==PANEL_IMAGE) mode="Image";
+    if (panel->kind==PANEL_EXPLORER) mode=panel->explorer.range ? "Select" : "Explorer";
     if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "Replace Char" : "Character";
     if (v->moving) mode="Move";
     ThemeRole role=panel->kind!=PANEL_EDITOR || v->moving || m->seeking ? THEME_ROSE :
                    m->mode==INSERT ? THEME_FOAM : m->mode==NORMAL ? THEME_IRIS : THEME_GOLD;
-    unsigned accent=tint(v,role), surface=tint(v,THEME_SURFACE);
+    unsigned accent=tint(v,role);
     TTF_Font *font=ui_font(v);
     int height=SDL_min(v->bar-8,TTF_GetFontHeight(font)+8);
-    Rect chip={MARGIN+PANE_GAP,h-v->bar+(v->bar-height)/2,text_width(font,mode)+18,height};
-    rounded(v,chip,6,mix(surface,accent,16));
-    ui_label(v,chip.x+9,chip,mode,accent);
+    Rect chip={PAD-4,h-v->bar+(v->bar-height)/2,text_width(font,mode)+18,height};
+    ui_label(v,chip.x+4,chip,mode,mix(tint(v,THEME_BASE),accent,56));
     char count[16]="", pending[80];
     if (m->count) SDL_snprintf(count,sizeof count,"%u",m->count);
     const char *op=m->pending==YANK ? "Yank" : m->pending==DELETE_OP ? "Delete" :
                    m->pending==CHANGE_OP ? "Change" : "";
     SDL_snprintf(pending,sizeof pending,"%s%s%s%s%s",v->sequence,*v->sequence && *op ? "  " : "",
                  op,m->count && (*v->sequence || *op) ? "  " : "",count);
-    if (panel->kind==PANEL_IMAGE && !*pending) {
-        ImageView *image=&panel->image;
-        SDL_snprintf(pending,sizeof pending,"%d × %d",image->texture->w,image->texture->h);
-        size_t len=strlen(pending);
-        if (image->scale>0) SDL_snprintf(pending+len,sizeof pending-len,"   %.0f%%",100*image->scale);
-        else SDL_strlcat(pending,"   Fit",sizeof pending);
+    // Left: pending keys, selection, then the last action. Right: position or view.
+    unsigned subtle=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),40);
+    char info[96]="";
+    int left=chip.x+chip.w+12, right=w-PAD;
+    if (panel->kind==PANEL_EDITOR) {
+        const Document *d=&panel->editor.doc;
+        size_t line=1, cursor=panel->editor.caret.cursor;
+        for (const char *p=d->bytes;(p=memchr(p,'\n',(size_t)(d->bytes+cursor-p)));p++) line++;
+        SDL_snprintf(info,sizeof info,"%u:%u",(unsigned)line,(unsigned)column(d,cursor)+1);
+    } else if (panel->kind==PANEL_IMAGE) {
+        int wide=panel->image.texture->w, high=panel->image.texture->h;
+        if (panel->image.scale>0) SDL_snprintf(info,sizeof info,"%d × %d   %.0f%%",wide,high,100*panel->image.scale);
+        else SDL_snprintf(info,sizeof info,"%d × %d",wide,high);
+    } else if (panel->kind==PANEL_EXPLORER) {
+        static const char *orders[]={"By name","By date","By size"};
+        const Explorer *dir=&panel->explorer;
+        if (*dir->filter) SDL_snprintf(info,sizeof info,"\"%.40s\"  %d of %d",dir->filter,dir->count,dir->total);
+        else SDL_snprintf(info,sizeof info,"%d item%s   %s%s",dir->count,dir->count==1 ? "" : "s",
+                          orders[dir->sort],dir->hide_dots ? ", dot files hidden" : "");
     }
-    int left=chip.x+chip.w+12;
-    unsigned subtle=tint(v,THEME_SUBTLE);
-    ui_label(v,left,chip,pending,subtle);
-    if (panel->path) {
-        int start=left+text_width(font,pending)+PAD;
-        int right=w-MARGIN-PANE_GAP;
-        if (start>=right) return;
-        int path_x=right-text_width(font,panel->path);
-        clip_to(v,(Rect){start,chip.y,right-start,chip.h});
-        ui_label(v,path_x,chip,panel->path,subtle);
-        SDL_SetRenderClipRect(v->renderer,NULL);
+    right_label(v,right,chip,info,subtle);
+    right-=text_width(font,info)+2*PAD;
+    if (*pending) {
+        ellipsized(v,left,chip,right-left,pending,subtle);
+        left+=text_width(font,pending)+2*PAD;
     }
+    const Explorer *x=&panel->explorer;
+    int chosen=panel->kind==PANEL_EXPLORER ? chosen_count(x) : 0;
+    if (chosen) {
+        Uint64 bytes=0;
+        bool folders=false;
+        for (int i=0;i<x->count;i++) {
+            if (!entry_chosen(x,i)) continue;
+            Entry item=visible_entry(x,i);
+            folders=folders || item.directory;
+            if (!item.directory) bytes+=item.size;
+        }
+        char size[32];
+        size_text(size,sizeof size,bytes);
+        SDL_snprintf(info,sizeof info,"%d selected%s%s",chosen,folders ? "" : ", ",folders ? "" : size);
+        ellipsized(v,left,chip,right-left,info,tint(v,THEME_IRIS));
+        left+=text_width(font,info)+2*PAD;
+    }
+    if (*v->hint) ellipsized(v,left,chip,right-left,v->hint,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),60));
+    else if (v->clip.count && panel->kind==PANEL_EXPLORER) {
+        SDL_snprintf(info,sizeof info,"%d %s, ready to paste",v->clip.count,v->clip.cut ? "cut" : "copied");
+        ellipsized(v,left,chip,right-left,info,subtle);
+        left+=text_width(font,info)+2*PAD;
+    }
+    if (*v->hint) left+=text_width(font,v->hint)+2*PAD;
+    // The full path fills whatever room is left. Its end matters most, so cut off its start.
+    const char *path=panel->kind==PANEL_EXPLORER ? panel->explorer.dir : panel->path;
+    if (!path || right-left<8*v->cell) return;
+    int path_width=text_width(font,path);
+    clip_to(v,(Rect){left,chip.y,right-left,chip.h});
+    ui_label(v,right-path_width,chip,path,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),30));
+    SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
 static void wrapped_text(View *v,int x,int y,int width,const char *text,unsigned color) {
@@ -641,8 +830,8 @@ static void draw_notice(View *v,int w,int h) {
     int text_w=0, text_h=0;
     TTF_GetStringSizeWrapped(ui_font(v),v->notice,0,limit,&text_w,&text_h);
     Rect box={w-text_w-2*pad-2*MARGIN,h-v->bar-text_h-2*pad-MARGIN,text_w+2*pad,text_h+2*pad};
-    unsigned surface=tint(v,THEME_SURFACE);
-    card(v,box,surface,mix(surface,tint(v,THEME_LOVE),55));
+    unsigned surface=veil(v,9);
+    card(v,box,surface,mix(surface,tint(v,THEME_LOVE),30));
     wrapped_text(v,box.x+pad,box.y+pad,limit,v->notice,tint(v,THEME_TEXT));
 }
 
@@ -663,7 +852,7 @@ static void draw_dialog(View *v,int w,int h) {
     SDL_RenderFillRect(v->renderer,&screen);
     SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_NONE);
 
-    card(v,box,tint(v,THEME_SURFACE),border_color(v));
+    card(v,box,veil(v,9),border_color(v));
     ui_label(v,box.x+pad,(Rect){box.x+pad,box.y+pad,inner,line},d->heading,tint(v,THEME_ROSE));
     wrapped_text(v,box.x+pad,box.y+pad+line+PAD,inner,d->detail,tint(v,THEME_TEXT));
 
@@ -676,7 +865,12 @@ static void draw_dialog(View *v,int w,int h) {
         unsigned color=tint(v,on ? THEME_TEXT : THEME_SUBTLE);
         d->boxes[i]=r;
         right=r.x-PAD;
-        rounded(v,r,6,tint(v,on ? THEME_SELECTION : THEME_OVERLAY));
+        if (on) {
+            rounded(v,r,7,veil(v,30));
+        } else {
+            rounded(v,r,7,border_color(v));
+            rounded(v,inset(r,1),6,veil(v,9));
+        }
         ui_label(v,r.x+12,r,name,color);
         // Underline the shortcut letter.
         char first[2]={name[0],0};
@@ -689,11 +883,12 @@ int entry_at(const View *v,float x,float y) {
     const Panel *item=&current->panels[current->layout.focus];
     if (item->kind!=PANEL_EXPLORER) return -1;
     const Explorer *dir=&item->explorer;
-    Rect content=pane_content(current->layout.boxes[current->layout.focus]);
+    Rect content=pane_content(v,current->layout.boxes[current->layout.focus]);
     if (x<content.x || x>=content.x+content.w || y<content.y || y>=content.y+content.h) return -1;
-    int row=((int)y-content.y)/v->height-(*dir->filter ? 1 : 0);
-    int index=dir->top+row;
-    return row>=0 && index<dir->count ? index : -1;
+    int height=explorer_height(v), above=(int)y-(content.y-4);
+    int index=dir->top+above/height;
+    bool shown=above>=0 && above/height<SDL_max(1,content.h/height);
+    return shown && index<dir->count ? index : -1;
 }
 void draw(View *v) {
     int w,h;
@@ -701,31 +896,41 @@ void draw(View *v) {
     Workspace *ws=v->workspace;
     Page *current=&ws->pages[ws->active];
     Tab *t=&current->layout;
-    layout(t,(Rect){MARGIN,v->bar+2,w-2*MARGIN,SDL_max(1,h-2*v->bar-4)});
+    layout(t,(Rect){0,v->bar,w,SDL_max(1,h-2*v->bar)});
     fill(v,(Rect){0,0,w,h},tint(v,THEME_BASE));
     draw_tabs(v,w);
     for (int i=0;i<t->count;i++) {
         Panel *item=&current->panels[i];
         Rect box=t->boxes[i];
-        Rect frame=pane_frame(box);
-        if (frame.w<1 || frame.h<1) continue;
-        unsigned border=border_color(v);
-        if (v->moving && v->drop==i+1) border=tint(v,THEME_ROSE);
-        else if (i==t->focus && t->count>1) border=mix(border,tint(v,THEME_IRIS),28);
-        card(v,frame,tint(v,THEME_BASE),border);
+        if (box.w<1 || box.h<1) continue;
+        int heading=heading_height(v,box);
+        if (heading) {
+            Rect row={box.x,box.y,box.w,heading};
+            draw_title(v,item,row,i==t->focus);
+        }
         if (item->kind==PANEL_EDITOR) draw_pane(v,item,box,i==t->focus);
         else if (item->kind==PANEL_IMAGE) draw_image(v,&item->image,box);
         else draw_tool(v,item,box,i==t->focus);
     }
+    for (int i=0;i<t->count-1;i++) soft_line(v,t->branches[i].divider);
+    if (v->moving && v->drop>0 && v->drop<=t->count) {
+        Rect target=t->boxes[v->drop-1];
+        unsigned accent=tint(v,THEME_ROSE);
+        fill(v,(Rect){target.x,target.y,target.w,2},accent);
+        fill(v,(Rect){target.x,target.y+target.h-2,target.w,2},accent);
+        fill(v,(Rect){target.x,target.y,2,target.h},accent);
+        fill(v,(Rect){target.x+target.w-2,target.y,2,target.h},accent);
+    }
+    soft_line(v,(Rect){0,h-v->bar,w,1});
     if (v->dragging>0 && v->dragging<t->count) {
         Rect divider=t->branches[v->dragging-1].divider;
-        fill(v,divider,tint(v,THEME_ROSE));
+        fill(v,divider,veil(v,60));
     }
     if (v->file_action) {
         static const char *captions[]={
             [ENTRY_FILE_IDLE]="",[ENTRY_FILE_CREATE]="New file",[ENTRY_FOLDER_CREATE]="New folder",
             [ENTRY_FILE_RENAME]="Rename to",[ENTRY_FILE_DELETE]="",[ENTRY_FILTER]="Filter",
-            [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as"
+            [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder"
         };
         const char *caption=captions[v->file_action];
         Rect row={PAD,h-v->bar,w-2*PAD,v->bar};
@@ -734,9 +939,15 @@ void draw(View *v) {
         int right=w-PAD-2;
         int width=text_width(v->font,v->entry_name);
         clip_to(v,(Rect){left,row.y,SDL_max(1,right-left+2),row.h});
-        int x=SDL_min(left,right-width), y=row.y+(row.h-TTF_GetFontHeight(v->font))/2;
+        int line=TTF_GetFontHeight(v->font);
+        int x=SDL_min(left,right-width), y=row.y+(row.h-line)/2;
+        int caret=span_width(v->font,v->entry_name,v->entry_cursor);
+        int anchor=span_width(v->font,v->entry_name,v->entry_anchor);
+        // Long text stays right-aligned until the caret would leave the field.
+        x=SDL_max(x,left-caret);
+        fill(v,(Rect){x+SDL_min(caret,anchor),y,SDL_abs(caret-anchor),line},tint(v,THEME_SELECTION));
         label(v,x,y,v->entry_name,strlen(v->entry_name),tint(v,THEME_TEXT));
-        fill(v,(Rect){x+width,y,2,TTF_GetFontHeight(v->font)},tint(v,THEME_ROSE));
+        fill(v,(Rect){x+caret,y,2,line},tint(v,THEME_ROSE));
         SDL_SetRenderClipRect(v->renderer,NULL);
     } else draw_status(v,&current->panels[t->focus],w,h);
     if (v->shell.editing || v->shell.visible) prompt(v,w,h);
@@ -770,7 +981,7 @@ void pointer(View *v, float x, float y, bool press) {
         Panel *item=&current->panels[t->focus];
         if (item->kind==PANEL_TERMINAL && item->terminal->dragging) {
             Terminal *term=item->terminal;
-            Rect content=pane_content(t->boxes[t->focus]);
+            Rect content=pane_content(v,t->boxes[t->focus]);
             int row=SDL_clamp(((int)y-content.y)/v->height,0,term->rows-1);
             int col=SDL_clamp(((int)x-content.x)/v->cell,0,term->cols-1);
             term->end=row*term->cols+col;
@@ -781,6 +992,7 @@ void pointer(View *v, float x, float y, bool press) {
         Rect r = t->boxes[i];
         if (x<r.x || x>=r.x+r.w || y<r.y || y>=r.y+r.h) continue;
         t->focus = i;
+        if (y<r.y+heading_height(v,r)) return;
         if (current->panels[i].kind==PANEL_TERMINAL) {
             Terminal *term=current->panels[i].terminal;
             term->dragging=true;
@@ -793,7 +1005,7 @@ void pointer(View *v, float x, float y, bool press) {
         Document *d=&e->doc;
         Pane *p = focused(e);
         size_t pos = p->top;
-        Rect content=pane_content(r);
+        Rect content=pane_content(v,r);
         int row=((int)y-content.y)/v->height;
         while (row-->0 && pos<d->length) pos = next_char(d,line_end(d,pos));
         int col=((int)x-content.x+v->cell/2)/v->cell;

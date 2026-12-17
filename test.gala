@@ -1,6 +1,0 @@
-import "core/fmt.gala";
-import "core/core.gala";
-fn main(): cint {
-	println("Your,momm");
-	return 0;
-}

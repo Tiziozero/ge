@@ -17,5 +17,5 @@ void terminal_close(Terminal *t);
 void terminal_size(Terminal *t,int cols,int rows);
 bool terminal_poll(Terminal *t);
 void terminal_input(Terminal *t,const char *key,bool text);
-void terminal_copy(Terminal *t);
-void terminal_paste(Terminal *t);
+bool terminal_copy(Terminal *t);
+void terminal_paste(Terminal *t,char *text);

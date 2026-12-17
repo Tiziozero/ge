@@ -43,14 +43,18 @@ typedef struct {
     Search search;
     FileAction file_action;
     char entry_name[1024];
+    size_t entry_cursor, entry_anchor; /* text between them is selected */
     Dialog dialog;
     char notice[1024];
+    char hint[128]; /* a quiet confirmation in the status bar */
+    FileList clip;  /* files waiting to be pasted inside ge */
 } View;
 
 bool set_font(View *view,const char *path,int size);
 int visible_rows(View *v, Rect box);
+int explorer_rows(View *v, Rect box);
 void draw(View *view);
-void zoom_image(ImageView *image, Rect box, Command cmd);
+void zoom_image(View *v, ImageView *image, Rect box, Command cmd);
 int tab_at(const View *view, float x, float y);
 int entry_at(const View *view, float x, float y);
 void pointer(View *view, float x, float y, bool press);
