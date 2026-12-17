@@ -378,8 +378,9 @@ static void draw_search(View *v, int w, int h) {
         if (i==s->selected) rounded(v,result,6,tint(v,THEME_SELECTION));
         clip_to(v,(Rect){header.x,result.y,header.w,result.h});
         ui_label(v,header.x,result,description,text);
+        // Clear the clip so the next row's highlight is not cut off.
+        SDL_SetRenderClipRect(v->renderer,NULL);
     }
-    SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
 static unsigned terminal_color(View *v,Terminal *t,VTermColor c) {

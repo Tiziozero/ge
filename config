@@ -70,6 +70,7 @@ keymap global    all     Alt+g             grep
 # Ctrl+Shift. File actions and OS clipboard.
 keymap global    all     Ctrl+Shift+o      open
 keymap file      all     Ctrl+Shift+s      save
+keymap file      all     Ctrl+s      save
 keymap file      all     Ctrl+Shift+a      save_as
 keymap global    all     Ctrl+Shift+c      copy_os
 keymap global    all     Ctrl+Shift+v      paste
