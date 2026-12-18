@@ -254,16 +254,33 @@ void half_page(Editor *e, int rows, bool down) {
     p->top=shift_lines(d,p->top,step);
 }
 
-void reveal_cursor(const Document *d, Pane *p, int rows, size_t cols) {
+// Scroll so the cursor shows, with margin lines kept above and below it where the file has them.
+void reveal_cursor(const Document *d, Pane *p, int rows, size_t cols, int margin) {
     size_t col = column(d,p->cursor);
     if (col < p->left) p->left = col;
     if (col >= p->left+cols) p->left = col-cols+1;
-    size_t line = line_start(d,p->cursor);
-    if (line < p->top) p->top = line;
-    size_t earliest = line;
-    for (int i=1; i<rows && earliest>p->top; i++)
-        earliest = line_start(d,earliest-1);
-    if (earliest > p->top) p->top = earliest;
+    if (margin > (rows-1)/2) margin = (rows-1)/2;
+    if (margin < 0) margin = 0;
+    size_t line = line_start(d,p->cursor), highest = line;
+    for (int i=0; i<margin && highest; i++) highest = line_start(d,highest-1);
+    if (highest < p->top) p->top = highest;
+    // Near the end of the file there are fewer lines to keep below the cursor.
+    int below = 0;
+    for (size_t at=line; below<margin; below++) {
+        size_t end = line_end(d,at);
+        if (end >= d->length) break;
+        at = next_char(d,end);
+    }
+    size_t lowest = line;
+    for (int i=0; i<rows-1-below && lowest>p->top; i++) lowest = line_start(d,lowest-1);
+    if (lowest > p->top) p->top = lowest;
+}
+
+// Put the cursor's line in the middle of the pane.
+void center_cursor(const Document *d, Pane *p, int rows) {
+    size_t top = line_start(d,p->cursor);
+    for (int i=rows/2; i>0 && top; i--) top = line_start(d,top-1);
+    p->top = top;
 }
 
 // Each edit stores just its changed bytes. An Insert session shares one group.

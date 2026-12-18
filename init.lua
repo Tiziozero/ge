@@ -9,6 +9,20 @@ ge.set("resize_step", 24)
 -- its edges to resize it, Alt+F4 to close.
 ge.set("borderless", true)
 
+-- Editing and scrolling
+-- scroll_margin:    lines kept between the cursor and the top or bottom of a pane.
+--                   The page moves instead of the cursor once it gets this close (0 turns it off).
+-- center_half_page: half_down and half_up (Alt+d, Alt+u) leave the cursor in the middle of the pane.
+-- auto_indent:      Return, o and O start the new line with the indent of the current one.
+ge.set("scroll_margin", 8)
+ge.set("center_half_page", true)
+ge.set("auto_indent", true)
+
+-- What the terminal sends for Ctrl+Backspace and Ctrl+Delete (delete a word), since shells
+-- don't agree: "windows" for PowerShell, "readline" for bash, zsh and fish (readline is the
+-- line editor bash uses; the others copy its keys). Leave it out to pick by system.
+-- ge.set("terminal_word_keys", "readline")
+
 -- Pick a theme: "black-pink", "rose-pine" or "classic".
 local theme = "black-pink"
 ge.set("theme", theme)
@@ -125,14 +139,34 @@ map("file", "all", "Left", "left")
 map("file", "all", "Right", "right")
 map("file", "all", "Up", "up")
 map("file", "all", "Down", "down")
-map("file", "all", "Home", "line_start")
+-- Home goes to the first character after the indent, then to the very start. Use
+-- "line_start" here instead to always go to the very start.
+map("file", "all", "Home", "smart_home")
 map("file", "all", "End", "line_end")
+map("file", "all", "Ctrl+Left", "word_left")
+map("file", "all", "Ctrl+Right", "word_right")
+map("file", "all", "Ctrl+Home", "file_start")
+map("file", "all", "Ctrl+End", "file_end")
+map("file", "all", "PageUp", "half_up")
+map("file", "all", "PageDown", "half_down")
 map("file", "all", "Ctrl+c", "normal")
 
 map("file", "insert", "Return", "newline")
 map("file", "insert", "Tab", "tab")
 map("file", "insert", "Backspace", "backspace")
 map("file", "insert", "Delete", "delete_next")
+
+-- Typing keys as in most text boxes, plus Vim's Ctrl+w and Ctrl+u.
+map("file", "insert", "Ctrl+Backspace", "delete_word_back")
+map("file", "insert", "Ctrl+w", "delete_word_back")
+map("file", "insert", "Ctrl+Delete", "delete_word")
+map("file", "insert", "Ctrl+u", "delete_to_line_start") -- to the indent, then the very start
+map("file", "insert", "Shift+Tab", "outdent")
+map("file", "insert", "Ctrl+Return", "open_below")
+map("file", "insert", "Ctrl+Shift+Return", "open_above")
+map("file", "insert", "Ctrl+v", "paste")
+map("file", "insert", "Ctrl+z", "undo")
+map("file", "insert", "Ctrl+y", "redo")
 
 map("file", "normal", "h", "left")
 map("file", "normal", "j", "down")
@@ -328,7 +362,8 @@ map("image", "normal", "x", "cut")
 map("image", "normal", "Y", "copy_path")
 map("image", "normal", ":", "command")
 
--- Terminal: send Enter to the shell, or restart an exited shell.
+-- Terminal: keys with no binding go straight to the shell, with Ctrl, Alt and Shift.
+-- Holding Ctrl repeats them. Return sends Enter, or restarts a shell that has exited.
 map("terminal", "normal", "Return", "terminal_enter")
 
 -- Search: current file, file finder and grep results.
@@ -342,12 +377,18 @@ map("search", "insert", "Ctrl+k", "up")
 map("search", "insert", "Down", "down")
 map("search", "insert", "Ctrl+j", "down")
 map("search", "insert", "Backspace", "backspace")
+map("search", "insert", "Ctrl+Backspace", "delete_word_back")
+map("search", "insert", "Ctrl+w", "delete_word_back")
+map("search", "insert", "Ctrl+u", "delete_to_line_start")
 map("search", "insert", "Ctrl+v", "paste")
 
 -- Command prompt.
 map("command", "insert", "Escape", "cancel")
 map("command", "insert", "Ctrl+c", "cancel")
 map("command", "insert", "Backspace", "backspace")
+map("command", "insert", "Ctrl+Backspace", "delete_word_back")
+map("command", "insert", "Ctrl+w", "delete_word_back")
+map("command", "insert", "Ctrl+u", "delete_to_line_start")
 map("command", "insert", "Ctrl+v", "paste")
 map("command", "insert", "Return", "accept")
 
@@ -362,6 +403,12 @@ map("filename", "insert", "Right", "right")
 map("filename", "insert", "Home", "line_start")
 map("filename", "insert", "End", "line_end")
 map("filename", "insert", "Delete", "delete_next")
+map("filename", "insert", "Ctrl+Backspace", "delete_word_back")
+map("filename", "insert", "Ctrl+w", "delete_word_back")
+map("filename", "insert", "Ctrl+Delete", "delete_word")
+map("filename", "insert", "Ctrl+u", "delete_to_line_start")
+map("filename", "insert", "Ctrl+Left", "word_left")
+map("filename", "insert", "Ctrl+Right", "word_right")
 
 -- Explorer filter prompt.
 map("filter", "insert", "Escape", "cancel")
@@ -374,6 +421,12 @@ map("filter", "insert", "Right", "right")
 map("filter", "insert", "Home", "line_start")
 map("filter", "insert", "End", "line_end")
 map("filter", "insert", "Delete", "delete_next")
+map("filter", "insert", "Ctrl+Backspace", "delete_word_back")
+map("filter", "insert", "Ctrl+w", "delete_word_back")
+map("filter", "insert", "Ctrl+Delete", "delete_word")
+map("filter", "insert", "Ctrl+u", "delete_to_line_start")
+map("filter", "insert", "Ctrl+Left", "word_left")
+map("filter", "insert", "Ctrl+Right", "word_right")
 
 -- Pointer: select tabs or panes, drag dividers or terminal selections, and move panes.
 map("global", "all", "Mouse1", "pointer_select")

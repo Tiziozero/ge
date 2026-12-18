@@ -325,7 +325,7 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
     int bottom=box.y+box.h-MARGIN;
     clip_to(v,(Rect){box.x,content.y-2,box.w,bottom-(content.y-2)});
     size_t cols=SDL_max(1,content.w/v->cell);
-    reveal_cursor(d,p,rows,cols);
+    reveal_cursor(d,p,rows,cols,v->keys ? v->keys->scroll_margin : 0);
     int drawn=rows+(content.y+rows*v->height<bottom);
     size_t col = column(d,p->cursor);
     size_t line = line_start(d,p->cursor);

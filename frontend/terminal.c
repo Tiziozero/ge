@@ -75,6 +75,8 @@ bool terminal_poll(Terminal *t) {
     return changed;
 }
 
+// Keys come as ge names them, such as "Ctrl+Shift+Left", and go to the shell as the bytes a
+// terminal sends for them, so word jumps and deletes work the way the shell expects.
 void terminal_input(Terminal *t,const char *key,bool text) {
     if (!t->pty) return;
     t->anchor=-1;
@@ -82,8 +84,34 @@ void terminal_input(Terminal *t,const char *key,bool text) {
         while (*key) vterm_keyboard_unichar(t->vt,SDL_StepUTF8(&key,NULL),VTERM_MOD_NONE);
         return;
     }
-    if (!strncmp(key,"Ctrl+",5) && key[5] && !key[6]) {
-        vterm_keyboard_unichar(t->vt,key[5],VTERM_MOD_CTRL);
+    static const struct { const char *prefix; VTermModifier mod; } mods[]={
+        {"Ctrl+",VTERM_MOD_CTRL},{"Alt+",VTERM_MOD_ALT},{"Shift+",VTERM_MOD_SHIFT}
+    };
+    VTermModifier mod=VTERM_MOD_NONE;
+    for (size_t i=0;i<SDL_arraysize(mods);i++) {
+        size_t n=strlen(mods[i].prefix);
+        if (!strncmp(key,mods[i].prefix,n)) { mod|=mods[i].mod; key+=n; }
+    }
+    // Shells have no standard key for deleting a word. PowerShell reads Ctrl+H, through
+    // ConPTY, as Ctrl+Backspace and Ctrl+Delete as itself; bash, zsh and fish use Alt+Backspace and Alt+D.
+    if (mod==VTERM_MOD_CTRL && (!strcmp(key,"Backspace") || !strcmp(key,"Delete"))) {
+        bool back=key[0]=='B';
+        if (t->readline) { enqueue(back ? "\x1b\x7f" : "\x1b" "d",2,t); return; }
+        if (back) { enqueue("\x08",1,t); return; }
+    }
+    static const struct { const char *name; uint32_t c; } chars[]={
+        {"Comma",','},{"Backslash",'\\'},{"Plus",'+'},{"Minus",'-'},{"Space",' '}
+    };
+    uint32_t c=0;
+    for (size_t i=0;i<SDL_arraysize(chars);i++) if (!strcmp(key,chars[i].name)) c=chars[i].c;
+    if (!c && key[0] && !key[1]) c=(unsigned char)key[0];
+    if (c) {
+        // Ctrl works with letters and a few signs; anything else has no standard bytes.
+        bool letter=c>='a' && c<='z';
+        if ((mod & VTERM_MOD_CTRL) && !letter && !strchr("\\]^_ ",(int)c)) return;
+        // Without Ctrl, a held Shift makes a letter capital: Alt+Shift+b sends Escape and B.
+        if ((mod & VTERM_MOD_SHIFT) && !(mod & VTERM_MOD_CTRL) && letter) c-='a'-'A';
+        vterm_keyboard_unichar(t->vt,c,mod);
         return;
     }
     static const struct { const char *name; VTermKey code; } keys[]={
@@ -94,7 +122,7 @@ void terminal_input(Terminal *t,const char *key,bool text) {
         {"PageUp",VTERM_KEY_PAGEUP},{"PageDown",VTERM_KEY_PAGEDOWN}
     };
     for (size_t i=0;i<SDL_arraysize(keys);i++)
-        if (!strcmp(key,keys[i].name)) vterm_keyboard_key(t->vt,keys[i].code,VTERM_MOD_NONE);
+        if (!strcmp(key,keys[i].name)) vterm_keyboard_key(t->vt,keys[i].code,mod);
 }
 
 // Cleans text in place before sending it.

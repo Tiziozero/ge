@@ -982,6 +982,12 @@ static void filename_key(App *a,const char *text,Command cmd) {
     case FINISH: v->entry_cursor=v->entry_anchor=len; return;
     case ERASE: replace_name(v,lo<hi ? lo : before,hi,""); break;
     case REMOVE_NEXT: replace_name(v,lo,lo<hi ? hi : after,""); break;
+    case WORD_LEFT: case WORD_RIGHT:
+        v->entry_cursor=v->entry_anchor=word_edge(name,len,cmd==WORD_LEFT ? lo : hi,cmd==WORD_LEFT);
+        return;
+    case ERASE_WORD: replace_name(v,lo<hi ? lo : word_edge(name,len,lo,true),hi,""); break;
+    case REMOVE_WORD: replace_name(v,lo,lo<hi ? hi : word_edge(name,len,hi,false),""); break;
+    case ERASE_LINE: replace_name(v,0,hi,""); break;
     case PASTE: {
         char *clip=SDL_GetClipboardText();
         if (clip) {
@@ -1211,6 +1217,7 @@ static void dispatch(App *a, const char *name, bool printable) {
     }
     if (scope==S_TERMINAL && (cmd==NONE || cmd==TERM_ENTER || cmd==PASTE)) {
         Terminal *term=old->terminal;
+        term->readline=a->map.readline_words;
         if (cmd==TERM_ENTER && !term->pty) {
             Terminal *next=terminal_open(term->cols,term->rows);
             if (next) { terminal_close(term); old->terminal=next; }
@@ -1221,6 +1228,9 @@ static void dispatch(App *a, const char *name, bool printable) {
             SDL_free(clip);
         }
         else if (cmd==TERM_ENTER) terminal_input(term,"Return",false);
+        // AltGr and the right Alt key type characters, which already arrive as text.
+        else if (!printable && SDL_strstr(name,"Alt+") &&
+                 (SDL_strstr(name,"Ctrl+") || !(SDL_GetModState() & SDL_KMOD_LALT))) return;
         else terminal_input(term,name,printable);
         return;
     }
@@ -1307,9 +1317,10 @@ static void dispatch(App *a, const char *name, bool printable) {
     }
     if (cmd<COMMAND_LINE) {
         size_t pos=e->caret.cursor;
-        bool far=!m->pending && (cmd==FIRST_LINE || cmd==LAST_LINE ||
+        bool far=!m->pending && (cmd==FIRST_LINE || cmd==LAST_LINE || cmd==TOP_OF_FILE || cmd==END_OF_FILE ||
                                  (cmd>=MATCH_PAIR && cmd<=PARAGRAPH_DOWN));
         m->rows=visible_rows(&a->view,t->boxes[t->focus]);
+        m->auto_indent=a->map.auto_indent;
         if (!execute(m,e,cmd)) error(a,"Out of memory.");
         if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) a->change_from=e->current;
         if (far && e->caret.cursor!=pos) push_jump(a,pos);
@@ -1386,10 +1397,13 @@ static void dispatch(App *a, const char *name, bool printable) {
     case SWAP_RIGHT: move_pane(t,RIGHT); return;
     case SWAP_UP: move_pane(t,UP); return;
     case SWAP_DOWN: move_pane(t,DOWN); return;
-    case HALF_DOWN: case HALF_UP:
-        half_page(e,visible_rows(&a->view,t->boxes[t->focus]),cmd==HALF_DOWN);
+    case HALF_DOWN: case HALF_UP: {
+        int rows=visible_rows(&a->view,t->boxes[t->focus]);
+        half_page(e,rows,cmd==HALF_DOWN);
         normalize(m,e);
+        if (a->map.center_half_page) center_cursor(&e->doc,&e->caret,rows);
         return;
+    }
     case SIZE_LEFT: case SIZE_RIGHT: case SIZE_UP: case SIZE_DOWN:
         resize_pane(t,cmd==SIZE_UP || cmd==SIZE_DOWN,
                     (cmd==SIZE_LEFT || cmd==SIZE_UP) ? -a->map.resize_step : a->map.resize_step);
@@ -1579,8 +1593,11 @@ static void key(App *a, SDL_KeyboardEvent k) {
     if (ctrl && k.repeat) {
         Scope scope=input_scope(&a->view,panel(a)->kind);
         Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope),token);
+        // Holding Ctrl repeats only keys that are safe to repeat, and every key a terminal gets.
+        bool editing=(repeat>=ERASE_WORD && repeat<=WORD_RIGHT) || repeat==UNDO_EDIT || repeat==REDO_EDIT;
         if (repeat!=HALF_DOWN && repeat!=HALF_UP && repeat!=ZOOM_IN && repeat!=ZOOM_OUT &&
-            repeat!=JUMP_BACK && repeat!=JUMP_FORWARD &&
+            repeat!=JUMP_BACK && repeat!=JUMP_FORWARD && !editing &&
+            !(scope==S_TERMINAL && repeat==NONE) &&
             (repeat<SIZE_LEFT || repeat>SIZE_DOWN)) return;
     }
     feed(a,token,false);

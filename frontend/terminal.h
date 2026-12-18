@@ -8,6 +8,7 @@ typedef struct {
     VTermScreen *screen;
     int rows, cols, anchor, end;
     bool dragging;
+    bool readline;  /* word keys for bash, zsh and fish rather than PowerShell */
     char *queue;
     size_t queued, offset, capacity;
 } Terminal;

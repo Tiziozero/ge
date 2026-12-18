@@ -146,6 +146,8 @@ void shell_input(Shell *s, const char *token, Command cmd) {
         }
         do { len--; } while (len && (s->command[len]&0xc0)==0x80);
         s->command[len]=0;
+    } else if (cmd==ERASE_WORD || cmd==ERASE_LINE) {
+        s->command[cmd==ERASE_LINE ? 0 : word_edge(s->command,len,len,true)]=0;
     } else if (cmd==PASTE) {
         char *clip=SDL_GetClipboardText();
         if (clip) {

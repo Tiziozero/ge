@@ -60,6 +60,37 @@ static size_t word_motion(Document *d, size_t pos, bool back, bool big) {
     return pos;
 }
 
+// From pos in a single line of text, the edge of the word before or after it, past any spaces first.
+size_t word_edge(const char *s, size_t length, size_t pos, bool back) {
+    if (back) {
+        while (pos && !kind((unsigned char)s[pos-1],false)) pos--;
+        if (!pos) return 0;
+        int cls=kind((unsigned char)s[pos-1],false);
+        while (pos && kind((unsigned char)s[pos-1],false)==cls) pos--;
+    } else {
+        while (pos<length && !kind((unsigned char)s[pos],false)) pos++;
+        if (pos==length) return length;
+        int cls=kind((unsigned char)s[pos],false);
+        while (pos<length && kind((unsigned char)s[pos],false)==cls) pos++;
+    }
+    return pos;
+}
+
+// The same within the document. At either end of a line, the step is to the neighbouring line.
+static size_t line_word_edge(const Document *d, size_t pos, bool back) {
+    size_t start=line_start(d,pos), end=line_end(d,pos);
+    if (back && pos==start) return previous(d,pos);
+    if (!back && pos>=end) return next_char(d,end);
+    return start+word_edge(d->bytes+start,end-start,pos-start,back);
+}
+
+// Spaces and tabs at the start of the line, up to pos.
+static size_t indent_end(const Document *d, size_t pos) {
+    size_t at=line_start(d,pos);
+    while (at<pos && (d->bytes[at]==' ' || d->bytes[at]=='\t')) at++;
+    return at;
+}
+
 static void move(Editor *e, Command cmd, bool inserting) {
     Pane *p=focused(e);
     Document *d=&e->doc;
@@ -367,6 +398,61 @@ static bool replace_chars(Editor *e, unsigned count, const char *character) {
     return ok;
 }
 
+// The empty line after a final newline is only for typing.
+static bool past_last_line(const Document *d, size_t pos) {
+    return pos==d->length && d->length && d->bytes[d->length-1]=='\n';
+}
+
+// Keys that edit and move the way they do in most text boxes.
+static bool typing_key(Modal *m, Editor *e, Command cmd, unsigned count) {
+    Document *d=&e->doc;
+    Pane *p=focused(e);
+    bool inserting=m->mode==INSERT, visual=m->mode==VISUAL || m->mode==LINES;
+    size_t pos=p->cursor;
+    if (cmd==ERASE_WORD || cmd==REMOVE_WORD || cmd==ERASE_LINE) {
+        if (visual) return true;
+        size_t at=pos;
+        for (unsigned i=0; i<count; i++) {
+            if (cmd==REMOVE_WORD) at=line_word_edge(d,at,false);
+            else if (cmd==ERASE_WORD || at==line_start(d,at)) at=line_word_edge(d,at,true);
+            else {
+                // Back to the indent, then on a second press back to the start of the line.
+                size_t indent=indent_end(d,line_end(d,at));
+                at=at>indent ? indent : line_start(d,at);
+            }
+        }
+        if (m->overwrite && cmd!=REMOVE_WORD) { p->cursor=at; return true; }
+        bool ok=cmd==REMOVE_WORD ? replace(e,pos,at,"") : replace(e,at,pos,"");
+        if (ok && !inserting) normalize(m,e);
+        return ok;
+    }
+    if (cmd==WORD_LEFT || cmd==WORD_RIGHT) {
+        bool back=cmd==WORD_LEFT;
+        for (unsigned i=0; i<count; i++) {
+            size_t at=p->cursor;
+            // Outside Insert the cursor sits on the last character, not past it.
+            if (!inserting && !back && at<line_end(d,at) && next_char(d,at)==line_end(d,at)) at=line_end(d,at);
+            size_t to=line_word_edge(d,at,back);
+            if (!inserting && past_last_line(d,to)) break;
+            p->cursor=to;
+        }
+        normalize(m,e);
+        m->failed=p->cursor==pos;
+        return true;
+    }
+    if (cmd==TOP_OF_FILE) p->cursor=0;
+    else if (cmd==END_OF_FILE) {
+        p->cursor=d->length;
+        if (!inserting && past_last_line(d,p->cursor)) p->cursor=line_end(d,previous(d,d->length));
+    } else if (cmd==SMART_HOME) {
+        // The first character that is not indent, or the very start if already there.
+        size_t start=line_start(d,pos), indent=indent_end(d,line_end(d,pos));
+        p->cursor=pos==indent ? start : indent;
+    }
+    normalize(m,e);
+    return true;
+}
+
 bool execute(Modal *m, Editor *e, Command cmd) {
     bool again=cmd==REPEAT_SEEK || cmd==REVERSE_SEEK;
     if (again) {
@@ -435,6 +521,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         return true;
     }
     if (op && !motion && cmd!=op) return true;
+    if (cmd>=ERASE_WORD && cmd<=SMART_HOME) return typing_key(m,e,cmd,count);
     if (cmd==REPLACE_CHAR) return replace_chars(e,count,m->target);
     if (cmd==REPLACE_MODE) {
         m->mode=INSERT;
@@ -465,21 +552,32 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         return move_lines(m,e,start,end,cmd==LINES_UP);
     }
     if (cmd==CENTER_VIEW) {
-        size_t top=line_start(d,pos);
-        for (int i=m->rows/2;i>0 && top;i--) top=line_start(d,top-1);
-        p->top=top;
+        center_cursor(d,p,m->rows);
         return true;
     }
     if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) {
+        // Undo while typing stays in Insert, and what is typed next starts a new step.
+        e->joining=false;
         while (count--) history_step(e,cmd!=UNDO_EDIT,cmd==OTHER_BRANCH);
-        m->mode=NORMAL;
+        if (m->mode!=INSERT) m->mode=NORMAL;
         normalize(m,e);
         return true;
     }
     if (cmd==BELOW || cmd==ABOVE) {
-        size_t at=cmd==BELOW ? line_end(d,pos) : line_start(d,pos);
-        if (!replace(e,at,at,d->crlf ? "\r\n" : "\n")) return false;
-        p->cursor=cmd==ABOVE ? at : next_char(d,at);
+        // The new line starts with this line's indent when auto_indent is set.
+        size_t start=line_start(d,pos), n=m->auto_indent ? indent_end(d,line_end(d,pos))-start : 0;
+        const char *nl=d->crlf ? "\r\n" : "\n";
+        size_t sep=strlen(nl);
+        char *text=malloc(n+sep+1);
+        if (!text) return false;
+        size_t at=cmd==BELOW ? line_end(d,pos) : start;
+        if (cmd==BELOW) { memcpy(text,nl,sep); memcpy(text+sep,d->bytes+start,n); }
+        else { memcpy(text,d->bytes+start,n); memcpy(text+n,nl,sep); }
+        text[n+sep]=0;
+        bool ok=replace(e,at,at,text);
+        free(text);
+        if (!ok) return false;
+        p->cursor=at+n+(cmd==BELOW ? sep : 0);
         m->mode=INSERT;
         return true;
     }
@@ -509,8 +607,23 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         normalize(m,e);
         return true;
     }
-    if (cmd==NEWLINE || cmd==TAB_CHAR)
-        return insert(e,cmd==TAB_CHAR ? "\t" : (d->crlf ? "\r\n" : "\n"));
+    if (cmd==TAB_CHAR) return insert(e,"\t");
+    if (cmd==NEWLINE) {
+        if (!m->auto_indent) return insert(e,d->crlf ? "\r\n" : "\n");
+        // Copy the indent before the cursor. A line left holding only indent is emptied.
+        size_t start=line_start(d,pos), n=indent_end(d,pos)-start;
+        size_t from=start+n==pos && pos==line_end(d,pos) ? start : pos;
+        const char *nl=d->crlf ? "\r\n" : "\n";
+        size_t sep=strlen(nl);
+        char *text=malloc(n+sep+1);
+        if (!text) return false;
+        memcpy(text,nl,sep);
+        memcpy(text+sep,d->bytes+start,n);
+        text[n+sep]=0;
+        bool ok=replace(e,from,pos,text);
+        free(text);
+        return ok;
+    }
     // Replacing text steps back over it instead of deleting more.
     if (cmd==ERASE && m->overwrite) { move(e,MOVE_LEFT,false); return true; }
     if (cmd==ERASE || cmd==REMOVE_NEXT) {

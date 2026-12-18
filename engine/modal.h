@@ -13,6 +13,7 @@ typedef enum {
     ERASE, REMOVE_NEXT, NEWLINE, TAB_CHAR,
     BELOW, ABOVE, YANK, YANK_LINE, PUT_AFTER, PUT_BEFORE, UNDO_EDIT, REDO_EDIT, OTHER_BRANCH, REPLACE_CHAR, JOIN_LINES, REPLACE_MODE,
     SWAP_CASE, INDENT, OUTDENT, LINES_UP, LINES_DOWN, CENTER_VIEW,
+    ERASE_WORD, REMOVE_WORD, ERASE_LINE, WORD_LEFT, WORD_RIGHT, TOP_OF_FILE, END_OF_FILE, SMART_HOME,
     COMMAND_LINE, OPEN_FILE, SAVE_FILE, SAVE_AS, PASTE, SPLIT_RIGHT, SPLIT_DOWN, CYCLE, CLOSE_VIEW,
     FOCUS_LEFT, FOCUS_RIGHT, FOCUS_UP, FOCUS_DOWN, NEW_TAB, CLOSE_TAB,
     TAB_1, TAB_2, TAB_3, TAB_4, TAB_5, TAB_6, TAB_7, TAB_8, TAB_9,
@@ -35,6 +36,7 @@ typedef struct {
     bool inner;     /* "i" was typed after change or yank, so a word comes next */
     bool overwrite; /* typing replaces text while in Insert */
     bool failed;    /* the last motion went nowhere, which ends a macro */
+    bool auto_indent; /* a new line starts with the indent of the one before */
 } Modal;
 
 typedef enum {
@@ -73,6 +75,10 @@ typedef struct {
     Binding entries[512];
     int count, font_size, resize_step;
     bool borderless; /* no title bar or frame from the system */
+    int scroll_margin;     /* lines kept between the cursor and the top or bottom edge */
+    bool center_half_page; /* half-page moves put the cursor in the middle of the pane */
+    bool auto_indent;      /* a new line starts with the indent of the one before */
+    bool readline_words;   /* terminal word keys: true for bash/zsh/fish, false for PowerShell */
     char font[1024];
     Theme theme;
     Wallpaper wallpaper;
@@ -85,4 +91,5 @@ Command lookup(const Keymap *map, Scope scope, Mode mode, const char *key);
 void selection(const Modal *m, Editor *e, size_t *lo, size_t *hi);
 void normalize(Modal *m, Editor *e);
 size_t word_at(const Document *d, size_t pos, size_t *end);
+size_t word_edge(const char *s, size_t length, size_t pos, bool back);
 bool execute(Modal *m, Editor *e, Command cmd);

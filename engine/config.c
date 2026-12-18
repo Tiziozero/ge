@@ -16,7 +16,9 @@ static const char *names[] = {
     "backspace","delete_next","newline","tab",
     "open_below","open_above","yank","yank_line","put_after","put_before",
     "undo","redo","other_branch","replace_char","join_lines","replace_mode",
-    "swap_case","indent","outdent","lines_up","lines_down","center_view","command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
+    "swap_case","indent","outdent","lines_up","lines_down","center_view",
+    "delete_word_back","delete_word","delete_to_line_start","word_left","word_right","file_start","file_end","smart_home",
+    "command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
     "focus_left","focus_right","focus_up","focus_down","new_tab","close_tab",
     "tab_1","tab_2","tab_3","tab_4","tab_5","tab_6","tab_7","tab_8","tab_9",
     "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","copy_os",
@@ -27,6 +29,8 @@ static const char *names[] = {
     "sort","toggle_hidden","pointer_toggle","pointer_range",
     "jump_back","jump_forward","record_macro","play_macro","replay_macro","grep_word","search_back","repeat_change","next_tab","previous_tab","open_folder_window","fullscreen"
 };
+
+_Static_assert(sizeof names/sizeof names[0]==COMMAND_COUNT,"every command needs a name");
 
 static const char *scope_names[]={
     "global","file","explorer","image","terminal","search","command","filename","filter",NULL
@@ -74,6 +78,19 @@ static int set_option(lua_State *L) {
     } else if (!strcmp(name,"borderless")) {
         luaL_checktype(L,2,LUA_TBOOLEAN);
         map->borderless=lua_toboolean(L,2);
+    } else if (!strcmp(name,"center_half_page") || !strcmp(name,"auto_indent")) {
+        luaL_checktype(L,2,LUA_TBOOLEAN);
+        if (!strcmp(name,"auto_indent")) map->auto_indent=lua_toboolean(L,2);
+        else map->center_half_page=lua_toboolean(L,2);
+    } else if (!strcmp(name,"scroll_margin")) {
+        lua_Integer value=luaL_checkinteger(L,2);
+        luaL_argcheck(L,value>=0 && value<=100,2,"scroll_margin must be 0..100");
+        map->scroll_margin=(int)value;
+    } else if (!strcmp(name,"terminal_word_keys")) {
+        const char *style=string_arg(L,2);
+        if (!strcmp(style,"readline")) map->readline_words=true;
+        else if (!strcmp(style,"windows")) map->readline_words=false;
+        else return luaL_error(L,"terminal_word_keys must be \"readline\" or \"windows\"");
     } else if (!strcmp(name,"syntax")) {
         luaL_checktype(L,2,LUA_TBOOLEAN);
         map->theme.syntax=lua_toboolean(L,2);
@@ -304,7 +321,13 @@ static int evaluate(lua_State *L) {
 }
 
 bool load_config(Keymap *out,const char *source,size_t length,const char *base,char *message,size_t capacity) {
-    ConfigLoad load={.map={.font_size=16,.resize_step=24,.theme=rose_pine},
+#ifdef _WIN32
+    bool readline=false;
+#else
+    bool readline=true;
+#endif
+    ConfigLoad load={.map={.font_size=16,.resize_step=24,.theme=rose_pine,.scroll_margin=8,
+                           .center_half_page=true,.auto_indent=true,.readline_words=readline},
                      .source=source,.base=base,.length=length};
     lua_State *L=luaL_newstate();
     if (!L) {

@@ -136,6 +136,9 @@ void search_key(Search *s, Editor *e, const char *name, Command cmd) {
         stop_scan(s);
         do { len--; } while (len && (s->query[len]&0xc0)==0x80);
         s->query[len]=0;
+    } else if ((cmd==ERASE_WORD || cmd==ERASE_LINE) && len) {
+        stop_scan(s);
+        s->query[cmd==ERASE_LINE ? 0 : word_edge(s->query,len,len,true)]=0;
     } else if (cmd==PASTE) {
         char *text=SDL_GetClipboardText();
         if (text) {
