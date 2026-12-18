@@ -5,10 +5,30 @@ ge.set("font", "CascadiaMono.ttf")
 ge.set("font_size", 16)
 ge.set("resize_step", 24)
 
+-- No title bar. Drag the empty part of the tab bar to move the window,
+-- its edges to resize it, Alt+F4 to close.
+ge.set("borderless", true)
+
 -- Pick a theme: "black-pink", "rose-pine" or "classic".
 local theme = "black-pink"
 ge.set("theme", theme)
 ge.set("syntax", true)
+
+-- Highlighting rules, one file per language in lua/syntax beside ge.exe.
+require("syntax.c")
+require("syntax.gala")
+
+-- Background image. Give a folder instead of a file for a slideshow. Remove the -- to use it.
+-- Paths are relative to ge.exe unless they start from a drive, like "C:/Users/kleid/Pictures".
+--   fit:        "cover" (fill, cropping the edges), "contain", "stretch", "tile" or "center"
+--   opacity:    0 to 1, how strongly the image shows through
+--   tint:       "#RRGGBB", multiplies the image's colors ("#ffffff" changes nothing)
+--   interval:   seconds between slides
+--   shuffle:    true or false
+--   transition: "fade", "slide" or "none"
+--   duration:   seconds a transition takes
+ge.background("../wp", { fit = "contain", opacity = 0.10, tint = "#ffd6e0",
+     interval = 30, shuffle = true, transition = "fade", duration = 1 })
 
 -- Your own colors on top of rose-pine.
 if theme == "rose-pine" then
@@ -35,20 +55,22 @@ end
 -- MODE: all, normal, insert, visual. Commas join keys in a sequence.
 
 -- Alt. Focus, arrange and navigate the workspace.
-map("global", "all", "Alt+h", "focus_left")
-map("global", "all", "Alt+j", "focus_down")
-map("global", "all", "Alt+k", "focus_up")
-map("global", "all", "Alt+l", "focus_right")
+map("global", "all", "Alt+Shift+h", "focus_left")
+map("global", "all", "Alt+Shift+j", "focus_down")
+map("global", "all", "Alt+Shift+k", "focus_up")
+map("global", "all", "Alt+Shift+l", "focus_right")
+map("global", "all", "Alt+h", "previous_tab")
+map("global", "all", "Alt+l", "next_tab")
 map("global", "all", "Alt+w", "cycle")
 
 map("global", "all", "Alt+Left", "swap_left")
 map("global", "all", "Alt+Right", "swap_right")
 map("global", "all", "Alt+Up", "swap_up")
 map("global", "all", "Alt+Down", "swap_down")
-map("global", "all", "Alt+Shift+h", "size_left")
-map("global", "all", "Alt+Shift+j", "size_down")
-map("global", "all", "Alt+Shift+k", "size_up")
-map("global", "all", "Alt+Shift+l", "size_right")
+map("global", "all", "Ctrl+Shift+h", "size_left")
+map("global", "all", "Ctrl+Shift+j", "size_down")
+map("global", "all", "Ctrl+Shift+k", "size_up")
+map("global", "all", "Ctrl+Shift+l", "size_right")
 
 map("global", "all", "Alt+v", "split_right")
 map("global", "all", "Alt+s", "split_down")
@@ -66,6 +88,9 @@ map("global", "all", "Alt+6", "tab_6")
 map("global", "all", "Alt+7", "tab_7")
 map("global", "all", "Alt+8", "tab_8")
 map("global", "all", "Alt+9", "tab_9")
+map("global", "all", "Alt+Comma", "previous_tab")
+map("global", "all", "Alt+.", "next_tab")
+map("global", "all", "Alt+Shift+g", "open_folder_window")
 
 -- Alt. Navigate the active buffer or find a destination.
 map("file", "all", "Alt+d", "half_down")
@@ -92,6 +117,7 @@ map("global", "all", "Ctrl+Shift+Plus", "zoom_in")
 map("global", "all", "Ctrl+Minus", "zoom_out")
 map("global", "all", "Ctrl+0", "zoom_reset")
 map("global", "all", "F5", "reload")
+map("global", "all", "F11", "fullscreen")
 
 -- Modal editing and basic text movement.
 map("file", "all", "Escape", "normal")
@@ -168,7 +194,7 @@ map("file", "normal", ":", "command")
 map("file", "normal", "/", "find")
 
 map("file", "normal", "n", "find_next")
-map("file", "normal", "?", "find_prev")
+map("file", "normal", "?", "search_back")
 map("file", "normal", "N", "find_prev")
 map("file", "normal", "e", "word_end")
 map("file", "normal", "f", "find_char")
@@ -186,6 +212,60 @@ map("file", "normal", "g,g", "first_line")
 map("file", "normal", "G", "last_line")
 map("file", "visual", "g,g", "first_line")
 map("file", "visual", "G", "last_line")
+
+-- More Vim keys. # goes to the first use of the word under the cursor; K greps for it.
+map("file", "normal", "W", "big_word")
+map("file", "normal", "B", "big_back_word")
+map("file", "normal", "E", "big_word_end")
+map("file", "normal", "%", "match_pair")
+map("file", "normal", "#", "first_match")
+map("file", "normal", "H", "screen_top")
+map("file", "normal", "L", "screen_bottom")
+map("file", "normal", "J", "join_lines")
+map("file", "visual", "W", "big_word")
+map("file", "visual", "B", "big_back_word")
+map("file", "visual", "E", "big_word_end")
+map("file", "visual", "%", "match_pair")
+map("file", "visual", "#", "first_match")
+map("file", "visual", "H", "screen_top")
+map("file", "visual", "L", "screen_bottom")
+map("file", "visual", "J", "join_lines")
+map("file", "normal", "K", "grep_word")
+map("file", "normal", "R", "replace_mode")
+
+-- Go back to the previous position, and forward again.
+map("file", "normal", "Ctrl+o", "jump_back")
+map("file", "normal", "Ctrl+i", "jump_forward")
+map("explorer", "normal", "Ctrl+o", "jump_back")
+
+-- Macros: q then a letter records, q stops, @ then the letter plays. Q or @@ repeats the last one.
+map("file", "normal", "q", "record_macro")
+map("file", "normal", "@", "play_macro")
+map("file", "normal", "Q", "replay_macro")
+
+-- . repeats the last change. ; and , repeat the last f or t, forwards and backwards.
+map("file", "normal", ".", "repeat_change")
+map("file", "normal", ";", "repeat_find")
+map("file", "normal", "Comma", "reverse_find")
+map("file", "normal", "*", "next_use")
+map("file", "normal", "^", "line_text")
+map("file", "normal", "~", "swap_case")
+map("file", "normal", ">", "indent")
+map("file", "normal", "<", "outdent")
+map("file", "visual", ";", "repeat_find")
+map("file", "visual", "Comma", "reverse_find")
+map("file", "visual", "*", "next_use")
+map("file", "visual", "^", "line_text")
+map("file", "visual", "~", "swap_case")
+map("file", "visual", ">", "indent")
+map("file", "visual", "<", "outdent")
+
+-- Alt. Bigger moves: by paragraph, center the view, and carry lines up or down.
+map("file", "all", "Alt+[", "paragraph_up")
+map("file", "all", "Alt+]", "paragraph_down")
+map("file", "all", "Alt+z", "center_view")
+map("file", "all", "Alt+Shift+Up", "lines_up")
+map("file", "all", "Alt+Shift+Down", "lines_down")
 
 -- Explorer: navigation, filtering and file operations.
 map("explorer", "normal", "/", "filter")

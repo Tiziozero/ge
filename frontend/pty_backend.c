@@ -120,6 +120,9 @@ Pty *pty_open(int cols,int rows) {
     p->writer=SDL_CreateThread(write_input,"ge-input",p);
     if (!p->writer) goto cleanup;
     start.StartupInfo.cb=sizeof start;
+    // Empty standard handles make the shell use the pseudo console. Otherwise it copies ge's own,
+    // which may point at nothing when ge was started by another program, and the shell quits at once.
+    start.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
     InitializeProcThreadAttributeList(NULL,1,0,&size);
     start.lpAttributeList=SDL_malloc(size);
     if (!start.lpAttributeList || !InitializeProcThreadAttributeList(start.lpAttributeList,1,0,&size)) goto cleanup;

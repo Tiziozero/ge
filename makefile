@@ -14,8 +14,12 @@ ifeq ($(wildcard build),)
 $(shell mkdir build)
 endif
 
-ge.exe: $(OBJ)
+ge.exe: $(OBJ) build/icon.res
 	$(CC) $(LDFLAGS) $^ $(LIBS) -o $@
+
+# Puts ge.ico inside ge.exe, for Explorer, shortcuts and the taskbar.
+build/icon.res: ge.rc ge.ico
+	$(ZIG) rc /:target x86_64 /fo $@ ge.rc
 
 build/%.o: %.c Makefile
 	$(CC) $(CFLAGS) $(if $(findstring vendor/,$<),-w,-Wall -Wextra) -c $< -o $@

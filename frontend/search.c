@@ -119,7 +119,7 @@ void search_update(Search *s, Editor *e) {
     stop_scan(s);
     if (s->mode==FIND_TEXT) {
         e->caret=s->origin;
-        s->found=find_match(e,s->query,false,true);
+        s->found=find_match(e,s->query,s->reverse,!s->reverse);
     } else if (s->mode==FIND_FILE || *s->query) {
         s->thread=SDL_CreateThread(scan,"ge-search",s);
         s->failed=!s->thread;

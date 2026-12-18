@@ -14,7 +14,7 @@ typedef struct {
     Command mode;
     char query[256];
     Pane origin;
-    bool found, failed;
+    bool found, failed, reverse;
     int selected;
     SDL_Thread *thread;
     SDL_AtomicInt cancel, count, done;

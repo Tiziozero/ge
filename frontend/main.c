@@ -3,10 +3,18 @@
 #include <SDL3/SDL_main.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <direct.h>
+#else
 #include <sys/stat.h>
 #include <errno.h>
+#include <unistd.h>
 #endif
+
+enum { MAX_JUMPS=64, MACROS=26 };
+typedef struct { char *path; size_t pos; } Jump;
+typedef struct { char *text; bool printable; } Step;
+typedef struct { Step *steps; int count; } Macro;
 
 typedef struct {
     Workspace ws;
@@ -15,6 +23,17 @@ typedef struct {
     SDL_Window *window;
     float scroll;
     Uint8 pointer_button;
+    Jump jumps[MAX_JUMPS];
+    int jump_count, jump_at; /* jump_at equals jump_count unless we have gone back */
+    Macro macros[MACROS];
+    Command macro_wait;      /* recording or playing needs a letter next */
+    unsigned macro_times;
+    char last_macro;
+    int playing;
+    Macro change, typing;    /* the last change, and the keys of the current command */
+    Panel *change_panel;
+    Edit *change_from;
+    bool repeating, interface_key;
 } App;
 static void finish_path(App *a);
 static void complete_path(View *v);
@@ -77,10 +96,15 @@ static bool background(App *a) {
     return running || search->thread || shell->process;
 }
 
+// Wait for input, waking up for background work and for the slideshow.
 static bool next_event(App *a,SDL_Event *event) {
-    while (background(a))
-        if (SDL_WaitEventTimeout(event,16)) return true;
-    return SDL_WaitEvent(event);
+    for (;;) {
+        int wait=background(a) ? 16 : -1, slide=backdrop_wait(&a->view.backdrop);
+        if (slide>=0 && (wait<0 || slide<wait)) wait=slide;
+        if (wait<0) return SDL_WaitEvent(event);
+        if (SDL_WaitEventTimeout(event,wait)) return true;
+        if (backdrop_tick(&a->view.backdrop,a->view.renderer)) draw(&a->view);
+    }
 }
 
 // Run an in-app dialog and return the chosen button. Button zero is always Cancel.
@@ -297,23 +321,9 @@ static bool read_panel(App *a, Panel *next, const char *path) {
         next->kind=PANEL_EXPLORER;
         return browse(&next->explorer,path);
     }
-    const char *ext=strrchr(path,'.');
-    bool png=ext && !SDL_strcasecmp(ext,".png");
-    bool bmp=ext && !SDL_strcasecmp(ext,".bmp");
-    if (png || bmp) {
-        SDL_Surface *surface=NULL;
-        if (bmp) surface=SDL_LoadBMP(path);
-        else {
-#if SDL_VERSION_ATLEAST(3,4,0)
-            surface=SDL_LoadPNG(path);
-#else
-            return SDL_SetError("PNG viewing requires SDL 3.4 or newer.");
-#endif
-        }
-        if (!surface) return false;
+    if (picture(path)) {
         next->kind=PANEL_IMAGE;
-        next->image.texture=SDL_CreateTextureFromSurface(a->view.renderer,surface);
-        SDL_DestroySurface(surface);
+        next->image.texture=load_picture(a->view.renderer,path);
         return next->image.texture!=NULL;
     }
 
@@ -409,10 +419,69 @@ static bool reload_map(App *a) {
         next.font[0]=0;
         next.font_size=16;
     }
+    if (!backdrop_set(&a->view.backdrop,a->view.renderer,&next.wallpaper)) error(a,SDL_GetError());
     a->map=next;
     a->view.theme=next.theme;
+    SDL_SetWindowBordered(a->window,!next.borderless);
     a->view.sequence[0]=0;
     return true;
+}
+
+// Remember a position in the focused file before leaving it.
+static bool push_jump(App *a,size_t pos) {
+    Panel *p=panel(a);
+    if (p->kind!=PANEL_EDITOR) return false;
+    while (a->jump_count>a->jump_at) SDL_free(a->jumps[--a->jump_count].path);
+    Jump *last=a->jump_count ? &a->jumps[a->jump_count-1] : NULL;
+    if (last && last->pos==pos && (last->path && p->path ? !strcmp(last->path,p->path) : last->path==p->path))
+        return true;
+    if (a->jump_count==MAX_JUMPS) {
+        SDL_free(a->jumps[0].path);
+        memmove(a->jumps,a->jumps+1,(MAX_JUMPS-1)*sizeof *a->jumps);
+        a->jump_count--;
+    }
+    a->jumps[a->jump_count++]=(Jump){p->path ? SDL_strdup(p->path) : NULL,pos};
+    a->jump_at=a->jump_count;
+    return true;
+}
+
+// Show a file: where it is already open, or in this pane.
+static bool show_file(App *a,const char *path) {
+    Panel *old=panel(a);
+    if (old->kind==PANEL_EDITOR && (path ? same_path(path,old->path) : !old->path)) return true;
+    for (int i=0;path && i<a->ws.count;i++) {
+        Page *pg=&a->ws.pages[(a->ws.active+i)%a->ws.count];
+        for (int j=0;j<pg->layout.count;j++) {
+            if (pg->panels[j].kind!=PANEL_EDITOR || !same_path(path,pg->panels[j].path)) continue;
+            a->ws.active=(int)(pg-a->ws.pages);
+            pg->layout.focus=j;
+            changed_focus(a,old);
+            return true;
+        }
+    }
+    return path && discard(a) && load(a,path);
+}
+
+static void go_jump(App *a,bool back) {
+    int from=a->jump_at;
+    if (back && from==a->jump_count) {
+        // Save where we are, so going forward can return here.
+        if (push_jump(a,panel(a)->editor.caret.cursor)) from=a->jump_count-1;
+    }
+    int to=back ? from-1 : from+1;
+    if (to<0 || to>=a->jump_count) {
+        a->jump_at=SDL_min(from,a->jump_count);
+        SDL_strlcpy(a->view.hint,back ? "No earlier position" : "No later position",sizeof a->view.hint);
+        return;
+    }
+    a->jump_at=to;
+    if (!show_file(a,a->jumps[to].path)) return;
+    Editor *e=&panel(a)->editor;
+    size_t pos=SDL_min(a->jumps[to].pos,e->doc.length);
+    while (pos && (e->doc.bytes[pos]&0xc0)==0x80) pos--;
+    e->caret.cursor=pos;
+    a->view.modal=(Modal){0};
+    normalize(&a->view.modal,e);
 }
 
 static void accept_search(App *a,OpenTarget target) {
@@ -420,15 +489,19 @@ static void accept_search(App *a,OpenTarget target) {
     Editor *e=&panel(a)->editor;
     if (s->mode==FIND_TEXT) {
         if (!s->found) return;
+        push_jump(a,s->origin.cursor);
+        e->backward=s->reverse;
         SDL_strlcpy(e->query,s->query,sizeof e->query);
     } else {
         if (s->selected>=SDL_GetAtomicInt(&s->count)) return;
         Match *hit=&s->hits[s->selected];
         if (target==OPEN_HERE && !discard(a)) return;
+        push_jump(a,e->caret.cursor);
         if (!open_target(a,hit->path,target)) return;
         e=&panel(a)->editor;
         if (hit->line && panel(a)->kind==PANEL_EDITOR) {
             SDL_strlcpy(e->query,s->query,sizeof e->query);
+            e->backward=false;
             if (hit->offset<e->doc.length && !strncmp(e->doc.bytes+hit->offset,s->query,strlen(s->query)))
                 e->caret.cursor=hit->offset;
             else find_match(e,s->query,false,true);
@@ -1025,7 +1098,10 @@ static void finish_path(App *a) {
     char *path=resolve_path(v->entry_name);
     if (!path) { error(a,"Out of memory."); return; }
     bool done=false;
-    if (v->file_action==ENTRY_OPEN) done=discard(a) && load(a,path);
+    if (v->file_action==ENTRY_OPEN && discard(a)) {
+        push_jump(a,panel(a)->editor.caret.cursor);
+        done=load(a,path);
+    } else if (v->file_action==ENTRY_OPEN) done=false;
     else {
         static const char *const buttons[]={"Cancel","Overwrite"};
         SDL_PathInfo info;
@@ -1063,6 +1139,10 @@ static void explorer_command(App *a,Command cmd,unsigned count) {
                                explorer_rows(&a->view,t->boxes[t->focus]));
     if (path) { open_target(a,path,target); SDL_free(path); }
 }
+static void play_macro(App *a,char letter,unsigned times);
+static void stop_recording(App *a);
+static void repeat_change(App *a,unsigned times);
+
 static void dispatch(App *a, const char *name, bool printable) {
     Panel *old=panel(a);
     Editor *e=&old->editor;
@@ -1098,6 +1178,11 @@ static void dispatch(App *a, const char *name, bool printable) {
     const char *text=printable && cmd==NONE ? name : NULL;
     if (cmd>=ZOOM_IN && cmd<=ZOOM_RESET) { zoom(a,cmd); return; }
     if (cmd==RELOAD) { reload_map(a); return; }
+    if (cmd==FULLSCREEN) {
+        bool full=(SDL_GetWindowFlags(a->window) & SDL_WINDOW_FULLSCREEN)!=0;
+        if (!SDL_SetWindowFullscreen(a->window,!full)) error(a,SDL_GetError());
+        return;
+    }
     OpenTarget destination=cmd==ACCEPT_RIGHT ? OPEN_RIGHT : cmd==ACCEPT_TAB ? OPEN_TAB : OPEN_HERE;
     if (scope==S_FILENAME || scope==S_FILTER) { filename_key(a,text,cmd); return; }
     if (scope==S_SEARCH) {
@@ -1214,26 +1299,60 @@ static void dispatch(App *a, const char *name, bool printable) {
     if (scope!=S_FILE && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
         (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
     if (cmd==NONE && printable && m->mode==INSERT) {
-        type_text(a,name);
+        size_t pos=e->caret.cursor;
+        if (m->overwrite && pos<line_end(&e->doc,pos)) {
+            if (!replace(e,pos,next_char(&e->doc,pos),name)) error(a,"Out of memory.");
+        } else type_text(a,name);
         return;
     }
     if (cmd<COMMAND_LINE) {
+        size_t pos=e->caret.cursor;
+        bool far=!m->pending && (cmd==FIRST_LINE || cmd==LAST_LINE ||
+                                 (cmd>=MATCH_PAIR && cmd<=PARAGRAPH_DOWN));
+        m->rows=visible_rows(&a->view,t->boxes[t->focus]);
         if (!execute(m,e,cmd)) error(a,"Out of memory.");
+        if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) a->change_from=e->current;
+        if (far && e->caret.cursor!=pos) push_jump(a,pos);
         return;
     }
+    a->macro_times=SDL_max(1u,m->count);
+    a->interface_key=cmd!=PASTE;
     m->count=m->prefix=0;
     m->pending=NONE;
     switch (cmd) {
-    case FIND_TEXT: case FIND_FILE: case GREP_FILES:
+    case JUMP_BACK: case JUMP_FORWARD: go_jump(a,cmd==JUMP_BACK); return;
+    case RECORD_MACRO:
+        if (a->view.recording) stop_recording(a);
+        else if (!a->playing) a->macro_wait=cmd;
+        return;
+    case PLAY_MACRO: a->macro_wait=cmd; return;
+    case REPEAT_CHANGE: repeat_change(a,a->macro_times); return;
+    case REPLAY_MACRO: play_macro(a,a->last_macro,a->macro_times); return;
+    case GREP_WORD: {
+        size_t end, start=word_at(&e->doc,e->caret.cursor,&end);
+        if (end==start || end-start>=sizeof s->query) return;
+        shell->visible=false;
+        s->mode=GREP_FILES;
+        s->origin=e->caret;
+        memcpy(s->query,e->doc.bytes+start,end-start);
+        search_update(s,e);
+        return;
+    }
+    case FIND_TEXT: case FIND_FILE: case GREP_FILES: case SEARCH_BACK:
         shell->visible=false;
         if (old->kind==PANEL_EDITOR) execute(m,e,ESCAPE);
-        s->mode=cmd;
+        s->mode=cmd==SEARCH_BACK ? FIND_TEXT : cmd;
+        s->reverse=cmd==SEARCH_BACK;
         s->origin=e->caret;
         search_update(s,e);
         return;
     case FIND_NEXT: case FIND_PREV:
-        find_match(e,e->query,cmd==FIND_PREV,false);
+    {
+        size_t pos=e->caret.cursor;
+        m->failed=!find_match(e,e->query,(cmd==FIND_PREV)!=e->backward,false);
+        if (!m->failed) push_jump(a,pos);
         return;
+    }
     case COMMAND_LINE:
         if (shell->process) shell->visible=true;
         else {
@@ -1277,6 +1396,9 @@ static void dispatch(App *a, const char *name, bool printable) {
         return;
     case NEW_TAB: new_tab(a); return;
     case CLOSE_TAB: close_tab(a); return;
+    case NEW_WINDOW: if (!start_new_window()) error(a,SDL_GetError()); return;
+    case NEXT_TAB: switch_tab(a,(a->ws.active+1)%a->ws.count); return;
+    case PREVIOUS_TAB: switch_tab(a,(a->ws.active+a->ws.count-1)%a->ws.count); return;
     case EXPLORER: case TERMINAL: case SPLIT_RIGHT: case SPLIT_DOWN: {
         bool stacked=cmd==SPLIT_DOWN || cmd==TERMINAL;
         Rect box=t->boxes[t->focus];
@@ -1306,12 +1428,121 @@ static void dispatch(App *a, const char *name, bool printable) {
     changed_focus(a,old);
 }
 
+static void clear_macro(Macro *macro) {
+    for (int i=0;i<macro->count;i++) SDL_free(macro->steps[i].text);
+    SDL_free(macro->steps);
+    *macro=(Macro){0};
+}
+
+static void stop_recording(App *a) {
+    // The key that stops recording is not part of the macro.
+    Macro *macro=&a->macros[a->view.recording-'a'];
+    if (macro->count) SDL_free(macro->steps[--macro->count].text);
+    SDL_snprintf(a->view.hint,sizeof a->view.hint,"Recorded %c",a->view.recording);
+    a->last_macro=a->view.recording;
+    a->view.recording=0;
+}
+
+static bool add_step(Macro *macro,const char *text,bool printable) {
+    Step *grown=SDL_realloc(macro->steps,(macro->count+1)*sizeof *grown);
+    char *copy=SDL_strdup(text);
+    if (grown) macro->steps=grown;
+    if (!grown || !copy) { SDL_free(copy); return false; }
+    macro->steps[macro->count++]=(Step){copy,printable};
+    return true;
+}
+
+// True between commands, when the next key starts a new one.
+static bool resting(App *a) {
+    const Modal *m=&a->view.modal;
+    return m->mode==NORMAL && !m->pending && !m->seeking && !m->count && !*a->view.sequence;
+}
+
+static void perform(App *a,const char *text,bool printable);
+
+static void repeat_change(App *a,unsigned times) {
+    if (a->repeating || !a->change.count) return;
+    a->repeating=true;
+    while (times--)
+        for (int i=0;i<a->change.count;i++)
+            perform(a,a->change.steps[i].text,a->change.steps[i].printable);
+    a->repeating=false;
+}
+
+// Keep the keys of each command. If they changed the text, "." plays them again.
+static void track(App *a,const char *text,bool printable) {
+    if (resting(a)) {
+        clear_macro(&a->typing);
+        a->change_panel=panel(a);
+        a->change_from=panel(a)->editor.current;
+    }
+    a->interface_key=false;
+    dispatch(a,text,printable);
+    Panel *p=panel(a);
+    if (p->kind!=PANEL_EDITOR || p!=a->change_panel) { clear_macro(&a->typing); return; }
+    // Keys such as save, or "." itself, are never part of a change.
+    if (a->interface_key) return;
+    add_step(&a->typing,text,printable);
+    if (!resting(a) || p->editor.current==a->change_from) return;
+    clear_macro(&a->change);
+    a->change=a->typing;
+    a->typing=(Macro){0};
+    a->change_from=p->editor.current;
+}
+
+// Handle one key press or piece of typed text, whether live or from a macro.
+static void perform(App *a,const char *text,bool printable) {
+    Command wait=a->macro_wait;
+    if (!wait) {
+        if (a->repeating) dispatch(a,text,printable);
+        else track(a,text,printable);
+        return;
+    }
+    a->macro_wait=NONE;
+    char letter=printable ? (char)SDL_tolower((unsigned char)*text) : 0;
+    if (wait==PLAY_MACRO && letter=='@') letter=a->last_macro;
+    if (letter<'a' || letter>'z') return;
+    if (wait==PLAY_MACRO) { play_macro(a,letter,a->macro_times); return; }
+    clear_macro(&a->macros[letter-'a']);
+    a->view.recording=letter;
+}
+
+static void play_macro(App *a,char letter,unsigned times) {
+    if (!letter || letter==a->view.recording || a->playing>=20) return;
+    Macro *macro=&a->macros[letter-'a'];
+    if (!macro->count) {
+        SDL_snprintf(a->view.hint,sizeof a->view.hint,"Macro %c is empty",letter);
+        return;
+    }
+    a->last_macro=letter;
+    a->playing++;
+    // Stop at the first motion that cannot move, so a large count ends by itself.
+    bool going=true;
+    a->view.modal.failed=false;
+    while (going && times--)
+        for (int i=0;going && i<macro->count;i++) {
+            perform(a,macro->steps[i].text,macro->steps[i].printable);
+            going=!a->view.modal.failed;
+        }
+    a->playing--;
+}
+
+static void feed(App *a,const char *text,bool printable) {
+    if (a->view.recording) {
+        if (!add_step(&a->macros[a->view.recording-'a'],text,printable)) error(a,"Out of memory.");
+    }
+    perform(a,text,printable);
+}
+
 static void key(App *a, SDL_KeyboardEvent k) {
     bool ctrl=(k.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
     bool alt=(k.mod & SDL_KMOD_ALT)!=0;
     const char *name=NULL;
     char letter[2]={0};
     switch (k.key) {
+    // Holding Shift for a capital must not cancel a pending count or operator.
+    case SDLK_LSHIFT: case SDLK_RSHIFT: case SDLK_LCTRL: case SDLK_RCTRL: case SDLK_LALT: case SDLK_RALT:
+    case SDLK_LGUI: case SDLK_RGUI: case SDLK_MODE: case SDLK_CAPSLOCK: case SDLK_NUMLOCKCLEAR: return;
     case SDLK_ESCAPE: name="Escape"; break;
     case SDLK_LEFT: name="Left"; break;
     case SDLK_RIGHT: name="Right"; break;
@@ -1348,9 +1579,11 @@ static void key(App *a, SDL_KeyboardEvent k) {
     if (ctrl && k.repeat) {
         Scope scope=input_scope(&a->view,panel(a)->kind);
         Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope),token);
-        if (repeat!=HALF_DOWN && repeat!=HALF_UP && repeat!=ZOOM_IN && repeat!=ZOOM_OUT) return;
+        if (repeat!=HALF_DOWN && repeat!=HALF_UP && repeat!=ZOOM_IN && repeat!=ZOOM_OUT &&
+            repeat!=JUMP_BACK && repeat!=JUMP_FORWARD &&
+            (repeat<SIZE_LEFT || repeat>SIZE_DOWN)) return;
     }
-    dispatch(a,token,false);
+    feed(a,token,false);
 }
 
 static void mouse_press(App *a,SDL_MouseButtonEvent button) {
@@ -1434,10 +1667,57 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     }
 }
 
+static Uint32 picked_event;
+
+static void SDLCALL folder_picked(void *data,const char *const *list,int filter) {
+    (void)data; (void)filter;
+    SDL_Event event={.type=picked_event};
+    event.user.data1=list && *list ? SDL_strdup(*list) : NULL;
+    SDL_PushEvent(&event);
+}
+
+// Opening a folder at start also makes it where grep, the file finder and commands look.
+static void open_start(App *a,const char *path) {
+    SDL_PathInfo info;
+    // Open first: a relative path means nothing once we are inside the folder.
+    if (load(a,path) && SDL_GetPathInfo(path,&info) && info.type==SDL_PATHTYPE_DIRECTORY) {
+#ifdef _WIN32
+        wchar_t *dir=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",path,SDL_strlen(path)+1);
+        if (dir) _wchdir(dir);
+        SDL_free(dir);
+#else
+        if (chdir(path)) {}
+#endif
+    }
+}
+
+// Without a title bar, the empty part of the tab bar moves the window and its edges resize it.
+static SDL_HitTestResult SDLCALL hit_test(SDL_Window *window,const SDL_Point *at,void *data) {
+    const View *v=data;
+    SDL_WindowFlags flags=SDL_GetWindowFlags(window);
+    if (!(flags & SDL_WINDOW_BORDERLESS) || (flags & SDL_WINDOW_FULLSCREEN)) return SDL_HITTEST_NORMAL;
+    int w,h,edge=6;
+    SDL_GetWindowSize(window,&w,&h);
+    if (!(flags & (SDL_WINDOW_MAXIMIZED|SDL_WINDOW_FULLSCREEN))) {
+        bool left=at->x<edge, right=at->x>=w-edge, top=at->y<edge, bottom=at->y>=h-edge;
+        if (top && left) return SDL_HITTEST_RESIZE_TOPLEFT;
+        if (top && right) return SDL_HITTEST_RESIZE_TOPRIGHT;
+        if (bottom && left) return SDL_HITTEST_RESIZE_BOTTOMLEFT;
+        if (bottom && right) return SDL_HITTEST_RESIZE_BOTTOMRIGHT;
+        if (top) return SDL_HITTEST_RESIZE_TOP;
+        if (bottom) return SDL_HITTEST_RESIZE_BOTTOM;
+        if (left) return SDL_HITTEST_RESIZE_LEFT;
+        if (right) return SDL_HITTEST_RESIZE_RIGHT;
+    }
+    if (at->y<v->bar && tab_at(v,(float)at->x,(float)at->y)<0) return SDL_HITTEST_DRAGGABLE;
+    return SDL_HITTEST_NORMAL;
+}
+
 int main(int argc, char **argv) {
     App a = {0};
     a.ws.count=1;
     a.view.workspace=&a.ws;
+    a.view.keys=&a.map;
     if (!SDL_Init(SDL_INIT_VIDEO) || !TTF_Init() ||
         !SDL_CreateWindowAndRenderer("ge",1000,680,SDL_WINDOW_RESIZABLE,&a.window,&a.view.renderer)) {
         fatal(&a,SDL_GetError());
@@ -1449,12 +1729,29 @@ int main(int argc, char **argv) {
         return 1;
     }
     SDL_SetWindowMinimumSize(a.window,400,260);
+    SDL_SetWindowHitTest(a.window,hit_test,&a.view);
+    round_corners(a.window);
     SDL_StartTextInput(a.window);
-    if (argc>1) load(&a,argv[1]);
+    bool pick=argc>1 && !strcmp(argv[1],"--pick");
+    if (pick) {
+        // The folder arrives as an event, since the dialog may answer from another thread.
+        picked_event=SDL_RegisterEvents(1);
+        SDL_ShowOpenFolderDialog(folder_picked,NULL,a.window,NULL,false);
+    } else if (argc>1) open_start(&a,argv[1]);
     draw(&a.view);
     SDL_Event event;
     bool running=true;
     while (running && next_event(&a,&event)) {
+        if (picked_event && event.type==picked_event) {
+            // Cancelling the picker closes ge, as nothing was chosen.
+            char *path=event.user.data1;
+            if (path) open_start(&a,path);
+            else running=false;
+            SDL_free(path);
+            picked_event=0;
+            if (running) draw(&a.view);
+            continue;
+        }
         switch (event.type) {
         case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             search_reset(&a.view.search);
@@ -1467,7 +1764,7 @@ int main(int argc, char **argv) {
             key(&a,event.key);
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (!(SDL_GetModState() & SDL_KMOD_LALT)) dispatch(&a,event.text.text,true);
+            if (!(SDL_GetModState() & SDL_KMOD_LALT)) feed(&a,event.text.text,true);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: mouse_press(&a,event.button); break;
         case SDL_EVENT_MOUSE_WHEEL: mouse_wheel(&a,event.wheel); break;
@@ -1504,10 +1801,15 @@ int main(int argc, char **argv) {
     }
     search_reset(&a.view.search);
     shell_destroy(&a.view.shell);
+    for (int i=0;i<a.jump_count;i++) SDL_free(a.jumps[i].path);
+    for (int i=0;i<MACROS;i++) clear_macro(&a.macros[i]);
+    clear_macro(&a.change);
+    clear_macro(&a.typing);
     free_files(&a.view.clip);
     for (int i=0; i<a.ws.count; i++) destroy_page(&a.ws.pages[i]);
     if (a.view.ui_font) TTF_CloseFont(a.view.ui_font);
     TTF_CloseFont(a.view.font);
+    backdrop_clear(&a.view.backdrop);
     SDL_DestroyRenderer(a.view.renderer);
     SDL_DestroyWindow(a.window);
     TTF_Quit();

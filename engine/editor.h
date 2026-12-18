@@ -30,7 +30,7 @@ typedef struct {
 typedef struct Edit Edit;
 typedef struct {
     Edit *roots, *current, *saved, *allocated;
-    bool joining, linewise;
+    bool joining, linewise, backward; /* backward: the last search went up */
     char *reg;
     Document doc;
     Pane caret;

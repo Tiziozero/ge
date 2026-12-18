@@ -62,3 +62,5 @@ int SDLCALL run_file_job(void *job);
 bool files_to_os(const FileList *files);
 bool files_from_os(FileList *out);
 void clear_os_files(void);
+bool start_new_window(void);
+void round_corners(SDL_Window *window);

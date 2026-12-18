@@ -198,67 +198,116 @@ int visible_rows(View *v, Rect box) {
     return SDL_max(1,pane_content(v,box).h/v->height);
 }
 
-// Highlight only visible rows. Token boundaries use byte offsets into the document.
-static ThemeRole token(const char *s,size_t *pos,size_t end) {
-    size_t start=*pos;
-    unsigned char ch=s[(*pos)++];
-    if (ch=='/' && *pos<end && (s[*pos]=='/' || s[*pos]=='*')) {
-        if (s[*pos]=='/') *pos=end;
-        else {
-            (*pos)++;
-            while (*pos+1<end && !(s[*pos]=='*' && s[*pos+1]=='/')) (*pos)++;
-            *pos=SDL_min(*pos+2,end);
-        }
-        return THEME_SUBTLE;
-    }
-    if (ch=='"' || ch=='\'' || ch=='`') {
-        while (*pos<end) {
-            char c=s[(*pos)++];
-            if (c=='\\' && *pos<end) (*pos)++;
-            else if (c==ch) break;
-        }
-        return THEME_GOLD;
-    }
-    if (SDL_isalnum(ch) || ch=='_' || ch=='@' || ch=='#' || ch>=128) {
-        while (*pos<end) {
-            unsigned char c=s[*pos];
-            if (c<128 && !SDL_isalnum(c) && c!='_') break;
-            (*pos)++;
-        }
-        if (SDL_isdigit(ch)) return THEME_ROSE;
-        if (ch=='@' || ch=='#') return THEME_IRIS;
-        static const char *keywords[]={
-            "fn","return","if","else","for","in","while","do","break","continue",
-            "switch","case","default","struct","union","enum","typedef","const",
-            "static","extern","import","alias","defer","cast","sizeof","goto"
-        };
-        static const char *types[]={
-            "void","int","float","double","char","unsigned","long","short","bool",
-            "size_t","string","byte","cstring","rawptr","i8","i16","i32","i64",
-            "u8","u16","u32","u64","f32","f64"
-        };
-        size_t len=*pos-start;
-        for (size_t i=0;i<SDL_arraysize(keywords);i++)
-            if (strlen(keywords[i])==len && !memcmp(s+start,keywords[i],len)) return THEME_IRIS;
-        for (size_t i=0;i<SDL_arraysize(types);i++)
-            if (strlen(types[i])==len && !memcmp(s+start,types[i],len)) return THEME_FOAM;
-        if (*pos<end && s[*pos]=='(') return THEME_ROSE;
-        if (SDL_isupper(ch)) return THEME_FOAM;
-    }
-    if (strchr("+-*/%=<>!&|^?:",ch)) return THEME_LOVE;
-    return THEME_TEXT;
+// Highlighting follows the rules from ge.syntax. Comments and strings can span lines,
+// so the state carries from one line to the next.
+typedef struct {
+    const Keymap *keys;
+    const Syntax *syntax;
+    int state;      /* 0 code, 1 inside a block comment, 2 inside a string */
+    char quote;
+    bool declare;   /* the next name is being declared, as after "fn" */
+} Lexer;
+
+static const Syntax *syntax_for(const Keymap *keys, const char *path) {
+    const char *dot=path ? strrchr(path,'.') : NULL;
+    if (!keys || !dot || strpbrk(dot,"/\\")) return NULL;
+    for (int i=0;i<keys->syntax_count;i++)
+        for (int j=0;j<keys->syntaxes[i].extension_count;j++)
+            if (!SDL_strcasecmp(dot+1,keys->syntaxes[i].extensions[j])) return &keys->syntaxes[i];
+    return NULL;
 }
 
-static bool highlight_path(const char *path) {
-    const char *ext=path ? strrchr(path,'.') : NULL;
-    return ext && (!SDL_strcasecmp(ext,".gala") || !SDL_strcasecmp(ext,".c") ||
-                   !SDL_strcasecmp(ext,".h"));
+static bool word_char(unsigned char c) { return SDL_isalnum(c) || c=='_' || c>=128; }
+
+static bool starts(const char *bytes, size_t at, size_t end, const char *text) {
+    size_t n=strlen(text);
+    return n && end-at>=n && !memcmp(bytes+at,text,n);
+}
+
+// Read one token at *pos, no further than end, and return its color.
+static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
+    const Syntax *s=lx->syntax;
+    size_t at=*pos;
+    if (lx->state==1) {
+        while (at<end && !starts(b,at,end,s->block_close)) at++;
+        if (at<end) { at+=strlen(s->block_close); lx->state=0; }
+        *pos=at;
+        return THEME_SUBTLE;
+    }
+    if (lx->state==2) {
+        if (s->escape && b[at]==s->escape) {
+            at=SDL_min(at+2,end);
+            if (b[at-1]=='x') for (int i=0;i<2 && at<end && SDL_isxdigit((unsigned char)b[at]);i++) at++;
+            *pos=at;
+            return THEME_LOVE;
+        }
+        while (at<end && b[at]!=lx->quote && !(s->escape && b[at]==s->escape)) at++;
+        if (at<end && b[at]==lx->quote) { at++; lx->state=0; }
+        *pos=at;
+        return THEME_GOLD;
+    }
+    unsigned char ch=(unsigned char)b[at];
+    if (starts(b,at,end,s->line_comment)) { *pos=end; return THEME_SUBTLE; }
+    if (starts(b,at,end,s->block_open)) {
+        lx->state=1;
+        *pos=at+strlen(s->block_open);
+        return *pos<end ? lex(lx,b,pos,end) : THEME_SUBTLE;
+    }
+    if (ch && strchr(s->quotes,ch)) {
+        lx->state=2;
+        lx->quote=(char)ch;
+        *pos=at+1;
+        return THEME_GOLD;
+    }
+    if (*s->directive && ch==(unsigned char)*s->directive) {
+        do at++; while (at<end && word_char((unsigned char)b[at]));
+        *pos=at;
+        return THEME_IRIS;
+    }
+    if (word_char(ch)) {
+        bool declared=lx->declare;
+        lx->declare=false;
+        if (SDL_isdigit(ch)) {
+            while (at<end && (word_char((unsigned char)b[at]) || b[at]=='.')) at++;
+            *pos=at;
+            return THEME_ROSE;
+        }
+        size_t start=at;
+        while (at<end && word_char((unsigned char)b[at])) at++;
+        *pos=at;
+        size_t n=at-start;
+        const Word *w=lx->keys->words+s->first;
+        for (int i=0;i<s->count;i++,w++) {
+            if (strlen(w->text)!=n || memcmp(w->text,b+start,n)) continue;
+            static const ThemeRole roles[]={THEME_IRIS,THEME_IRIS,THEME_ROSE,THEME_FOAM,THEME_IRIS};
+            lx->declare=w->kind==WORD_DECLARE;
+            return roles[w->kind];
+        }
+        if (declared) return THEME_ROSE;
+        while (at<end && (b[at]==' ' || b[at]=='\t')) at++;
+        return at<end && b[at]=='(' ? THEME_ROSE : THEME_TEXT;
+    }
+    *pos=at+1;
+    if (ch!=' ' && ch!='\t') lx->declare=false;
+    return strchr("+-*/%=<>!&|^?:~",ch) ? THEME_LOVE : THEME_TEXT;
+}
+
+// Bring the state up to the given line start, such as the first line on screen.
+static void lex_until(Lexer *lx, const Document *d, size_t to) {
+    size_t at=0;
+    while (at<to) {
+        size_t end=line_end(d,at);
+        while (at<end) lex(lx,d->bytes,&at,end);
+        if (end>=d->length) break;
+        at=next_char(d,end);
+    }
 }
 
 static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
     Editor *e=&panel->editor;
     Pane *p=focused(e);
-    bool highlight=v->theme.syntax && highlight_path(panel->path);
+    Lexer lx={.keys=v->keys,.syntax=v->theme.syntax ? syntax_for(v->keys,panel->path) : NULL};
+    bool highlight=lx.syntax!=NULL;
     Document *d=&e->doc;
     size_t lo,hi;
     selection(&v->modal,e,&lo,&hi);
@@ -270,13 +319,19 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
     }
     int rows=visible_rows(v,box);
     Rect content=pane_content(v,box);
-    clip_to(v,(Rect){box.x,content.y-2,box.w,content.h+2});
+    // Whole rows rarely fill the pane exactly, so draw one more row into the leftover
+    // space and the bottom padding, cut off just inside the border. The cursor still
+    // scrolls by whole rows, so it never sits on this partial row.
+    int bottom=box.y+box.h-MARGIN;
+    clip_to(v,(Rect){box.x,content.y-2,box.w,bottom-(content.y-2)});
     size_t cols=SDL_max(1,content.w/v->cell);
     reveal_cursor(d,p,rows,cols);
+    int drawn=rows+(content.y+rows*v->height<bottom);
     size_t col = column(d,p->cursor);
     size_t line = line_start(d,p->cursor);
     size_t start = p->top;
-    for (int row=0; row<rows; row++) {
+    if (highlight) lex_until(&lx,d,start);
+    for (int row=0; row<drawn; row++) {
         int y=content.y+row*v->height;
         int x=content.x;
         size_t end = line_end(d,start);
@@ -305,7 +360,7 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
                 continue;
             }
             if (highlight) {
-                while (token_end<=i) role=token(d->bytes,&token_end,end);
+                while (token_end<=i) role=lex(&lx,d->bytes,&token_end,end);
             } else token_end=end;
             size_t run=i,first=c;
             while (i<token_end && c<p->left+cols && d->bytes[i]!='\t') {
@@ -315,6 +370,8 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
             if (!highlight || i-run>1 || d->bytes[run]!=' ')
                 label(v,x+(int)(first-p->left)*v->cell,y,d->bytes+run,i-run,tint(v,role));
         }
+        // Finish the line, even past the right edge, so the next one starts in the right state.
+        while (highlight && token_end<end) lex(&lx,d->bytes,&token_end,end);
         if (end == d->length) break;
         start = next_char(d,end);
     }
@@ -388,7 +445,7 @@ static void draw_search(View *v, int w, int h) {
     else if (total) SDL_snprintf(status,sizeof status,"%d / %d%s",s->selected+1,total,
                                   total==RESULT_LIMIT ? "+" : "");
     else if (*s->query || s->mode==FIND_FILE) SDL_strlcpy(status,"No results",sizeof status);
-    const char *prefix=s->mode==FIND_TEXT ? "Find" : s->mode==FIND_FILE ? "Files" : "Grep";
+    const char *prefix=s->mode==FIND_TEXT ? (s->reverse ? "Find up" : "Find") : s->mode==FIND_FILE ? "Files" : "Grep";
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
     TTF_Font *font=ui_font(v);
     int left=header.x+text_width(font,prefix)+PAD;
@@ -741,6 +798,7 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     if (panel->kind==PANEL_IMAGE) mode="Image";
     if (panel->kind==PANEL_EXPLORER) mode=panel->explorer.range ? "Select" : "Explorer";
     if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "Replace Char" : "Character";
+    if (panel->kind==PANEL_EDITOR && m->overwrite) mode="Replace";
     if (v->moving) mode="Move";
     ThemeRole role=panel->kind!=PANEL_EDITOR || v->moving || m->seeking ? THEME_ROSE :
                    m->mode==INSERT ? THEME_FOAM : m->mode==NORMAL ? THEME_IRIS : THEME_GOLD;
@@ -750,6 +808,8 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     Rect chip={PAD-4,h-v->bar+(v->bar-height)/2,text_width(font,mode)+18,height};
     ui_label(v,chip.x+4,chip,mode,mix(tint(v,THEME_BASE),accent,56));
     char count[16]="", pending[80];
+    char recording[24]="";
+    if (v->recording) SDL_snprintf(recording,sizeof recording,"Recording %c",v->recording);
     if (m->count) SDL_snprintf(count,sizeof count,"%u",m->count);
     const char *op=m->pending==YANK ? "Yank" : m->pending==DELETE_OP ? "Delete" :
                    m->pending==CHANGE_OP ? "Change" : "";
@@ -777,6 +837,10 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     }
     right_label(v,right,chip,info,subtle);
     right-=text_width(font,info)+2*PAD;
+    if (*recording) {
+        ui_label(v,left,chip,recording,mix(tint(v,THEME_BASE),tint(v,THEME_ROSE),70));
+        left+=text_width(font,recording)+2*PAD;
+    }
     if (*pending) {
         ellipsized(v,left,chip,right-left,pending,subtle);
         left+=text_width(font,pending)+2*PAD;
@@ -898,6 +962,7 @@ void draw(View *v) {
     Tab *t=&current->layout;
     layout(t,(Rect){0,v->bar,w,SDL_max(1,h-2*v->bar)});
     fill(v,(Rect){0,0,w,h},tint(v,THEME_BASE));
+    backdrop_draw(&v->backdrop,v->renderer,w,h);
     draw_tabs(v,w);
     for (int i=0;i<t->count;i++) {
         Panel *item=&current->panels[i];

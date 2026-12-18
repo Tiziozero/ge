@@ -828,3 +828,39 @@ bool files_from_os(FileList *out) {
 
 void clear_os_files(void) { SDL_ClearClipboardData(); }
 #endif
+
+// Start another ge, which asks for a folder before opening.
+bool start_new_window(void) {
+    char *exe=NULL;
+#ifdef _WIN32
+    wchar_t path[32768];
+    DWORD n=GetModuleFileNameW(NULL,path,32768);
+    if (n && n<32768) exe=SDL_iconv_string("UTF-8","UTF-16LE",(const char *)path,(n+1)*sizeof *path);
+#else
+    char *found=realpath("/proc/self/exe",NULL);
+    if (found) exe=SDL_strdup(found);
+    free(found);
+#endif
+    if (!exe) return SDL_SetError("Could not find ge.exe.");
+    const char *args[]={exe,"--pick",NULL};
+    SDL_Process *process=SDL_CreateProcess(args,false);
+    SDL_free(exe);
+    // Letting go of the handle leaves the new window running.
+    if (process) SDL_DestroyProcess(process);
+    return process!=NULL;
+}
+
+// Windows 11 rounds the corners of a window that asks. Earlier versions have no such option.
+void round_corners(SDL_Window *window) {
+#ifdef _WIN32
+    HWND hwnd=SDL_GetPointerProperty(SDL_GetWindowProperties(window),SDL_PROP_WINDOW_WIN32_HWND_POINTER,NULL);
+    HMODULE dwm=LoadLibraryW(L"dwmapi.dll");
+    typedef HRESULT (WINAPI *SetAttribute)(HWND,DWORD,LPCVOID,DWORD);
+    SetAttribute set=dwm ? (SetAttribute)(void (*)(void))GetProcAddress(dwm,"DwmSetWindowAttribute") : NULL;
+    DWORD round=2;   // DWMWCP_ROUND
+    if (hwnd && set) set(hwnd,33,&round,sizeof round);   // 33 is DWMWA_WINDOW_CORNER_PREFERENCE
+    if (dwm) FreeLibrary(dwm);
+#else
+    (void)window;
+#endif
+}

@@ -3,6 +3,7 @@
 #include "terminal.h"
 #include "explorer.h"
 #include "search.h"
+#include "wallpaper.h"
 #include "../engine/modal.h"
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -46,8 +47,11 @@ typedef struct {
     size_t entry_cursor, entry_anchor; /* text between them is selected */
     Dialog dialog;
     char notice[1024];
+    char recording; /* the macro being recorded, or zero */
     char hint[128]; /* a quiet confirmation in the status bar */
     FileList clip;  /* files waiting to be pasted inside ge */
+    Backdrop backdrop;
+    const Keymap *keys; /* settings from init.lua, including syntax rules */
 } View;
 
 bool set_font(View *view,const char *path,int size);
