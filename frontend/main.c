@@ -222,6 +222,10 @@ static void destroy_page(Page *p) {
 static void changed_focus(App *a, Panel *old) {
     Panel *next=panel(a);
     if (old==next) return;
+    // A pane left behind goes back to its resting mode, as files return to Normal:
+    // a terminal to typing, an explorer without its Visual range.
+    if (old->kind==PANEL_TERMINAL) terminal_browse(old->terminal,false);
+    if (old->kind==PANEL_EXPLORER) old->explorer.range=0;
     old->editor.joining=false;
     next->editor.reg=old->editor.reg;
     next->editor.linewise=old->editor.linewise;
@@ -938,30 +942,14 @@ static void select_stem(View *v,bool folder) {
     v->entry_cursor=!folder && dot && dot!=name ? (size_t)(dot-v->entry_name) : strlen(v->entry_name);
 }
 
-static void replace_name(View *v,size_t first,size_t last,const char *text) {
-    size_t n=strlen(text);
-    char *at=v->entry_name+first;
-    memmove(at+n,v->entry_name+last,strlen(v->entry_name+last)+1);
-    memcpy(at,text,n);
-    v->entry_cursor=v->entry_anchor=first+n;
-}
+static void explorer_command(App *a,Command cmd,unsigned count);
 
 static void filename_key(App *a,const char *text,Command cmd) {
     View *v=&a->view;
     Explorer *x=&panel(a)->explorer;
     bool filtering=v->file_action==ENTRY_FILTER;
     bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE;
-    const char *name=v->entry_name;
-    size_t len=strlen(name);
-    size_t lo=SDL_min(v->entry_cursor,v->entry_anchor), hi=SDL_max(v->entry_cursor,v->entry_anchor);
-    size_t before=lo, after=hi;
-    if (before) do { before--; } while (before && (name[before]&0xc0)==0x80);
-    if (after<len) do { after++; } while ((name[after]&0xc0)==0x80);
-    if (text) {
-        size_t capacity=filtering ? sizeof x->filter : sizeof v->entry_name;
-        if (strlen(text)>=capacity-(len-(hi-lo))) return;
-        replace_name(v,lo,hi,text);
-    } else switch (cmd) {
+    switch (text ? NONE : cmd) {
     case ESCAPE:
         if (filtering) filter_entries(x,x->filter);
         v->file_action=ENTRY_FILE_IDLE;
@@ -976,19 +964,16 @@ static void filename_key(App *a,const char *text,Command cmd) {
     case TAB_CHAR:
         if (choosing) complete_path(v);
         return;
-    // Moving off a selection first collapses it to that side.
-    case MOVE_LEFT: v->entry_cursor=v->entry_anchor=lo<hi ? lo : before; return;
-    case MOVE_RIGHT: v->entry_cursor=v->entry_anchor=lo<hi ? hi : after; return;
-    case START: v->entry_cursor=v->entry_anchor=0; return;
-    case FINISH: v->entry_cursor=v->entry_anchor=len; return;
-    case ERASE: replace_name(v,lo<hi ? lo : before,hi,""); break;
-    case REMOVE_NEXT: replace_name(v,lo,lo<hi ? hi : after,""); break;
-    case WORD_LEFT: case WORD_RIGHT:
-        v->entry_cursor=v->entry_anchor=word_edge(name,len,cmd==WORD_LEFT ? lo : hi,cmd==WORD_LEFT);
+    // While filtering, the same keys as the search box pick and open entries.
+    case MOVE_UP: case MOVE_DOWN:
+        if (filtering) explorer_command(a,cmd,1);
         return;
-    case ERASE_WORD: replace_name(v,lo<hi ? lo : word_edge(name,len,lo,true),hi,""); break;
-    case REMOVE_WORD: replace_name(v,lo,lo<hi ? hi : word_edge(name,len,hi,false),""); break;
-    case ERASE_LINE: replace_name(v,0,hi,""); break;
+    case ACCEPT_RIGHT: case ACCEPT_TAB:
+        if (!filtering) return;
+        SDL_strlcpy(x->filter,v->entry_name,sizeof x->filter);
+        v->file_action=ENTRY_FILE_IDLE;
+        explorer_command(a,cmd,0);
+        return;
     case PASTE: {
         char *clip=SDL_GetClipboardText();
         if (clip) {
@@ -998,9 +983,11 @@ static void filename_key(App *a,const char *text,Command cmd) {
         }
         return;
     }
-    default: return;
+    default: break;
     }
-    if (filtering) filter_entries(x,v->entry_name);
+    size_t capacity=filtering ? sizeof x->filter : sizeof v->entry_name;
+    if (edit_line(v->entry_name,capacity,&v->entry_cursor,&v->entry_anchor,text,cmd)>0 && filtering)
+        filter_entries(x,v->entry_name);
 }
 
 static char *resolve_path(const char *path) {
@@ -1134,18 +1121,30 @@ static Scope input_scope(const View *v,PanelKind kind) {
     }
 }
 
+// Text boxes are always typed into; panes are in whatever mode they are in.
 static Mode input_mode(const View *v,Scope scope,const Panel *p) {
-    if (scope==S_FILE) return v->modal.mode==LINES ? VISUAL : v->modal.mode;
-    // A terminal types into the shell in Insert, and moves over its scrollback in Normal.
-    if (scope==S_TERMINAL) return p->terminal->browsing ? NORMAL : INSERT;
     if (scope==S_SEARCH || scope==S_COMMAND || scope==S_FILENAME || scope==S_FILTER) return INSERT;
-    return NORMAL;
+    Mode mode=pane_mode(v,p);
+    return mode==LINES ? VISUAL : mode;
 }
 static void explorer_command(App *a,Command cmd,unsigned count) {
     Tab *t=&page(a)->layout;
     OpenTarget target=cmd==ACCEPT_RIGHT ? OPEN_RIGHT : cmd==ACCEPT_TAB ? OPEN_TAB : OPEN_HERE;
     int rows=explorer_rows(&a->view,t->boxes[t->focus]);
     Explorer *x=&panel(a)->explorer;
+    // Moves that depend on the view work as they do in files.
+    int last=SDL_max(0,x->count-rows), margin=SDL_clamp(a->map.scroll_margin,0,(rows-1)/2);
+    switch (cmd) {
+    case SCREEN_TOP: case SCREEN_BOTTOM: {
+        int at=cmd==SCREEN_TOP ? x->top+(x->top>0 ? margin : 0) : x->top+rows-1-(x->top<last ? margin : 0);
+        if (x->count) x->selected=SDL_clamp(at,0,x->count-1);
+        return;
+    }
+    case CENTER_VIEW: x->top=SDL_clamp(x->selected-rows/2,0,last); return;
+    case TOP_OF_FILE: cmd=FIRST_LINE; count=0; break;
+    case END_OF_FILE: cmd=LAST_LINE; count=0; break;
+    default: break;
+    }
     char *path=explorer_action(x,cmd,count,rows);
     // Half pages centre the selection, as they do in files.
     if ((cmd==HALF_DOWN || cmd==HALF_UP) && a->map.center_half_page) x->top=x->selected-rows/2;
@@ -1221,7 +1220,13 @@ static void dispatch(App *a, const char *name, bool printable) {
         unsigned count=m->count;
         m->count=0;
         TermResult result=terminal_command(old->terminal,cmd,count,a->map.scroll_margin,a->map.center_half_page);
-        if (result==TERM_COPIED) SDL_strlcpy(a->view.hint,"Copied",sizeof a->view.hint);
+        if (result==TERM_COPIED) {
+            // Copies also go where y and p work, so p in a file pastes them.
+            char *clip=SDL_GetClipboardText();
+            if (clip && !set_register(e,clip,old->terminal->whole)) error(a,"Out of memory.");
+            SDL_free(clip);
+            SDL_strlcpy(a->view.hint,"Copied",sizeof a->view.hint);
+        }
         if (result==TERM_COPY_FAILED) error(a,SDL_GetError());
         // Anything else that is not a workspace command does nothing here.
         if (result!=TERM_IGNORED || cmd<COMMAND_LINE || cmd==TERM_ENTER || cmd==NONE) return;
@@ -1307,6 +1312,7 @@ static void dispatch(App *a, const char *name, bool printable) {
             return;
         case ACCEPT: case ACCEPT_RIGHT: case ACCEPT_TAB: case MOVE_UP: case MOVE_DOWN:
         case FIRST_LINE: case LAST_LINE: case HALF_DOWN: case HALF_UP:
+        case SCREEN_TOP: case SCREEN_BOTTOM: case CENTER_VIEW: case TOP_OF_FILE: case END_OF_FILE:
         case PARENT_DIR: case REFRESH_DIR: case SORT_DIR: case TOGGLE_HIDDEN: case SELECT_CHAR:
         case MARK_ENTRY: case MARK_ALL: case EXTEND_UP: case EXTEND_DOWN:
             explorer_command(a,cmd,count);
@@ -1375,6 +1381,7 @@ static void dispatch(App *a, const char *name, bool printable) {
         s->mode=GREP_FILES;
         s->origin=e->caret;
         memcpy(s->query,e->doc.bytes+start,end-start);
+        s->cursor=s->anchor=end-start;
         search_update(s,e);
         return;
     }
@@ -1397,8 +1404,7 @@ static void dispatch(App *a, const char *name, bool printable) {
         if (shell->process) shell->visible=true;
         else {
             shell->visible=false;
-            shell->editing=true;
-            shell->command[0]=0;
+            shell_open(shell);
             // Commands typed in an explorer run in the folder on show.
             SDL_strlcpy(shell->dir,old->kind==PANEL_EXPLORER ? old->explorer.dir : "",sizeof shell->dir);
         }
@@ -1703,13 +1709,18 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     a->scroll-=lines;
     if (!lines) return;
     Panel *item=&page(a)->panels[index];
-    int amount=SDL_abs(lines);
-    if (item->kind==PANEL_EXPLORER)
-        explorer_action(&item->explorer,lines>0 ? MOVE_UP : MOVE_DOWN,(unsigned)amount,0);
-    else if (item->kind==PANEL_IMAGE) item->image.pan_y-=lines*16;
-    else if (item->kind==PANEL_TERMINAL) terminal_wheel(item->terminal,lines,a->map.scroll_margin);
+    // The wheel scrolls the view everywhere. The cursor, or the explorer's selection, only
+    // moves when it would otherwise sit inside the scroll margin.
+    int margin=a->map.scroll_margin;
+    if (item->kind==PANEL_EXPLORER) {
+        Explorer *x=&item->explorer;
+        int rows=explorer_rows(v,tab->boxes[index]), last=SDL_max(0,x->count-rows);
+        x->top=SDL_clamp(x->top-lines,0,last);
+        if (x->count) x->selected=SDL_clamp(line_in_view(x->selected,x->top,rows,margin,last),0,x->count-1);
+    } else if (item->kind==PANEL_IMAGE) item->image.pan_y-=lines*16;
+    else if (item->kind==PANEL_TERMINAL) terminal_wheel(item->terminal,lines,margin);
     else if (item->kind==PANEL_EDITOR) {
-        half_page(&item->editor,2*amount,lines<0);
+        scroll_view(&item->editor,-lines,visible_rows(v,tab->boxes[index]),margin);
         if (index==tab->focus) normalize(&v->modal,&item->editor);
     }
 }

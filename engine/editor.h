@@ -66,3 +66,7 @@ int pane_at(const Tab *tab, int x, int y);
 void swap_panes(Tab *tab, int first, int second);
 void move_pane(Tab *tab, Action direction);
 void drag_divider(Tab *tab, int index, int position);
+int reveal_line(int top, int line, int rows, int margin, int max_top);
+int line_in_view(int line, int top, int rows, int margin, int max_top);
+void scroll_view(Editor *e, int lines, int rows, int margin);
+bool set_register(Editor *e, const char *text, bool linewise);

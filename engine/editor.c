@@ -426,3 +426,50 @@ void move_pane(Tab *tab,Action direction) {
     swap_panes(tab,first,tab->focus);
     tab->focus=first;
 }
+
+// Views over numbered lines, such as lists and the terminal, share these rules with files.
+// The top line that shows line with margin rows around it, where there are rows to keep.
+int reveal_line(int top, int line, int rows, int margin, int max_top) {
+    margin = margin < 0 ? 0 : margin > (rows-1)/2 ? (rows-1)/2 : margin;
+    if (line-margin < top) top = line-margin;
+    if (line+margin > top+rows-1) top = line+margin-rows+1;
+    return top < 0 ? 0 : top > max_top ? max_top : top;
+}
+
+// After the view moves on its own, as with the mouse wheel, the line nearest to line that
+// sits margin rows inside it. Edges of the whole text need no margin.
+int line_in_view(int line, int top, int rows, int margin, int max_top) {
+    margin = margin < 0 ? 0 : margin > (rows-1)/2 ? (rows-1)/2 : margin;
+    int highest = top + (top > 0 ? margin : 0);
+    int lowest = top + rows-1 - (top < max_top ? margin : 0);
+    if (lowest < highest) lowest = highest;
+    return line < highest ? highest : line > lowest ? lowest : line;
+}
+
+// Scroll a file by lines (down when positive), keeping the cursor margin rows inside the view.
+void scroll_view(Editor *e, int lines, int rows, int margin) {
+    Pane *p=focused(e);
+    Document *d=&e->doc;
+    p->top=shift_lines(d,p->top,lines);
+    margin = margin < 0 ? 0 : margin > (rows-1)/2 ? (rows-1)/2 : margin;
+    size_t first=shift_lines(d,p->top,p->top ? margin : 0);
+    size_t bottom=shift_lines(d,p->top,rows-1);
+    bool more=line_end(d,bottom)<d->length;
+    size_t last=shift_lines(d,p->top,rows-1-(more ? margin : 0));
+    if (last<first) last=first;
+    size_t line=line_start(d,p->cursor), col=column(d,p->cursor);
+    if (line<first) p->cursor=at_column(d,first,col);
+    else if (line>last) p->cursor=at_column(d,last,col);
+}
+
+// Fill the register that y and p use, as copying from a terminal does.
+bool set_register(Editor *e, const char *text, bool linewise) {
+    size_t n=strlen(text);
+    char *copy=malloc(n+1);
+    if (!copy) return false;
+    memcpy(copy,text,n+1);
+    free(e->reg);
+    e->reg=copy;
+    e->linewise=linewise;
+    return true;
+}

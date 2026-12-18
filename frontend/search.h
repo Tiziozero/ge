@@ -14,6 +14,7 @@ typedef struct {
 typedef struct {
     Command mode;
     char query[256];
+    size_t cursor, anchor; /* where typing goes in query */
     Pane origin;
     bool found, failed, reverse;
     int selected;

@@ -397,37 +397,34 @@ void search_update(Search *s, Editor *e) {
 }
 
 void search_key(Search *s, Editor *e, const char *name, Command cmd) {
-    size_t len=strlen(s->query);
-    if (name) {
-        if (strlen(name)>=sizeof s->query-len) return;
-        stop_scan(s);
-        strcpy(s->query+len,name);
-    } else if (cmd==ERASE && len) {
-        stop_scan(s);
-        do { len--; } while (len && (s->query[len]&0xc0)==0x80);
-        s->query[len]=0;
-    } else if ((cmd==ERASE_WORD || cmd==ERASE_LINE) && len) {
-        stop_scan(s);
-        s->query[cmd==ERASE_LINE ? 0 : word_edge(s->query,len,len,true)]=0;
-    } else if (cmd==PASTE) {
-        char *text=SDL_GetClipboardText();
-        if (text) {
-            text[strcspn(text,"\r\n")]=0;
-            search_key(s,e,text,NONE);
-            SDL_free(text);
+    char *clip=NULL;
+    if (cmd==PASTE) {
+        clip=SDL_GetClipboardText();
+        if (!clip) return;
+        clip[strcspn(clip,"\r\n")]=0;
+        name=clip;
+    }
+    // Edit a copy: a running search reads the query, so it stops before the query changes.
+    char query[sizeof s->query];
+    size_t cursor=s->cursor, anchor=s->anchor;
+    memcpy(query,s->query,sizeof query);
+    int changed=edit_line(query,sizeof query,&cursor,&anchor,name,name ? NONE : cmd);
+    SDL_free(clip);
+    if (changed>=0) {
+        if (changed) {
+            stop_scan(s);
+            memcpy(s->query,query,sizeof query);
         }
-        return;
-    } else {
-        int step=0;
-        if (cmd==MOVE_DOWN) step=1;
-        if (cmd==MOVE_UP) step=-1;
-        if (!step) return;
-        if (s->mode==FIND_TEXT) s->found=find_match(e,s->query,step<0,false);
-        else {
-            int total=SDL_GetAtomicInt(&s->count);
-            if (total) s->selected=(s->selected+step+total)%total;
-        }
+        s->cursor=cursor;
+        s->anchor=anchor;
+        if (changed) search_update(s,e);
         return;
     }
-    search_update(s,e);
+    int step=cmd==MOVE_DOWN ? 1 : cmd==MOVE_UP ? -1 : 0;
+    if (!step) return;
+    if (s->mode==FIND_TEXT) s->found=find_match(e,s->query,step<0,false);
+    else {
+        int total=SDL_GetAtomicInt(&s->count);
+        if (total) s->selected=(s->selected+step+total)%total;
+    }
 }

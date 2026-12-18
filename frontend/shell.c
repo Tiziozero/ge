@@ -64,6 +64,8 @@ finish:
 }
 
 void shell_destroy(Shell *s) {
+    for (int i=0; i<s->history_count; i++) SDL_free(s->history[i]);
+    s->history_count=0;
     if (s->pipe) CloseHandle(s->pipe);
     if (s->process) CloseHandle(s->process);
     s->process=s->pipe=NULL;
@@ -128,32 +130,59 @@ void shell_poll(Shell *s) {
 }
 
 void shell_destroy(Shell *s) {
+    for (int i=0; i<s->history_count; i++) SDL_free(s->history[i]);
+    s->history_count=0;
     if (s->process) SDL_DestroyProcess(s->process);
     s->process=NULL;
 }
 #endif
 
-void shell_input(Shell *s, const char *token, Command cmd) {
-    size_t len=strlen(s->command);
-    if (token) {
-        if (strlen(token)<sizeof s->command-len) strcpy(s->command+len,token);
-    } else if (cmd==ESCAPE) s->editing=false;
-    else if (cmd==ACCEPT) shell_start(s);
-    else if (cmd==ERASE) {
-        if (!len) {
-            s->editing=false;
-            return;
-        }
-        do { len--; } while (len && (s->command[len]&0xc0)==0x80);
-        s->command[len]=0;
-    } else if (cmd==ERASE_WORD || cmd==ERASE_LINE) {
-        s->command[cmd==ERASE_LINE ? 0 : word_edge(s->command,len,len,true)]=0;
-    } else if (cmd==PASTE) {
-        char *clip=SDL_GetClipboardText();
-        if (clip) {
-            clip[strcspn(clip,"\r\n")]=0;
-            shell_input(s,clip,NONE);
-            SDL_free(clip);
-        }
+// Keep a command for Up to bring back, unless it repeats the last one.
+static void remember(Shell *s) {
+    if (!*s->command || (s->history_count && !strcmp(s->history[s->history_count-1],s->command))) return;
+    char *copy=SDL_strdup(s->command);
+    if (!copy) return;
+    if (s->history_count==(int)SDL_arraysize(s->history)) {
+        SDL_free(s->history[0]);
+        memmove(s->history,s->history+1,(SDL_arraysize(s->history)-1)*sizeof *s->history);
+        s->history_count--;
     }
+    s->history[s->history_count++]=copy;
+}
+
+// Up goes back through earlier commands; Down comes forward to what was being typed.
+static void recall(Shell *s, bool back) {
+    int at=s->history_at+(back ? -1 : 1);
+    if (at<0 || at>s->history_count) return;
+    if (s->history_at==s->history_count) SDL_strlcpy(s->draft,s->command,sizeof s->draft);
+    SDL_strlcpy(s->command,at==s->history_count ? s->draft : s->history[at],sizeof s->command);
+    s->history_at=at;
+    s->cursor=s->anchor=strlen(s->command);
+}
+
+void shell_open(Shell *s) {
+    s->editing=true;
+    s->command[0]=0;
+    s->cursor=s->anchor=0;
+    s->history_at=s->history_count;
+}
+
+void shell_input(Shell *s, const char *token, Command cmd) {
+    if (cmd==ESCAPE) { s->editing=false; return; }
+    if (cmd==ACCEPT) {
+        remember(s);
+        shell_start(s);
+        return;
+    }
+    // Backspace in an empty prompt closes it.
+    if (cmd==ERASE && !*s->command) { s->editing=false; return; }
+    if (cmd==MOVE_UP || cmd==MOVE_DOWN) { recall(s,cmd==MOVE_UP); return; }
+    char *clip=NULL;
+    if (cmd==PASTE) {
+        if (!(clip=SDL_GetClipboardText())) return;
+        clip[strcspn(clip,"\r\n")]=0;
+        token=clip;
+    }
+    edit_line(s->command,sizeof s->command,&s->cursor,&s->anchor,token,token ? NONE : cmd);
+    SDL_free(clip);
 }

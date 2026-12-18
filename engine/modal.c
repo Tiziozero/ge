@@ -76,6 +76,47 @@ size_t word_edge(const char *s, size_t length, size_t pos, bool back) {
     return pos;
 }
 
+// One-line text fields: the search, command, name and filter boxes all edit through this.
+// A selection between anchor and cursor is replaced by typing and removed by deleting.
+// Returns 1 when the text changed, 0 when only the cursor moved, -1 for keys it does not handle.
+int edit_line(char *text, size_t capacity, size_t *cursor, size_t *anchor, const char *typed, Command cmd) {
+    size_t len=strlen(text);
+    size_t lo=*cursor<*anchor ? *cursor : *anchor, hi=*cursor<*anchor ? *anchor : *cursor;
+    if (hi>len) lo=hi=len;
+    size_t before=lo, after=hi;
+    if (before) do { before--; } while (before && (text[before]&0xc0)==0x80);
+    if (after<len) do { after++; } while ((text[after]&0xc0)==0x80);
+    size_t from=lo, to=hi;
+    const char *insert="";
+    if (typed) {
+        // Text that does not fit is left out rather than cut through a character.
+        if (strlen(typed)>=capacity-(len-(hi-lo))) return -1;
+        insert=typed;
+    } else {
+        switch (cmd) {
+    // Moving off a selection first collapses it to that side.
+    case MOVE_LEFT: *cursor=*anchor=lo<hi ? lo : before; return 0;
+    case MOVE_RIGHT: *cursor=*anchor=lo<hi ? hi : after; return 0;
+    case START: case SMART_HOME: case LINE_TEXT: *cursor=*anchor=0; return 0;
+    case FINISH: *cursor=*anchor=len; return 0;
+    case WORD_LEFT: *cursor=*anchor=word_edge(text,len,lo,true); return 0;
+    case WORD_RIGHT: *cursor=*anchor=word_edge(text,len,hi,false); return 0;
+    case ERASE: if (lo==hi) from=before; break;
+    case REMOVE_NEXT: if (lo==hi) to=after; break;
+    case ERASE_WORD: if (lo==hi) from=word_edge(text,len,lo,true); break;
+    case REMOVE_WORD: if (lo==hi) to=word_edge(text,len,hi,false); break;
+    case ERASE_LINE: from=0; break;
+    default: return -1;
+        }
+    }
+    size_t n=strlen(insert);
+    if (from==to && !n) return 0;
+    memmove(text+from+n,text+to,len-to+1);
+    memcpy(text+from,insert,n);
+    *cursor=*anchor=from+n;
+    return 1;
+}
+
 // The same within the document. At either end of a line, the step is to the neighbouring line.
 static size_t line_word_edge(const Document *d, size_t pos, bool back) {
     size_t start=line_start(d,pos), end=line_end(d,pos);

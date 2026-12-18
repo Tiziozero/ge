@@ -343,13 +343,9 @@ static void set_top(Terminal *t,int top) {
     t->scroll=t->kept-SDL_clamp(top,0,t->kept);
 }
 
-// Scroll so the cursor shows, with margin lines above and below it where there are any.
+// Scroll so the cursor shows, with margin lines around it, by the same rule as files and lists.
 static void reveal(Terminal *t,int margin) {
-    margin=SDL_clamp(margin,0,(t->rows-1)/2);
-    int top=terminal_top(t);
-    if (t->cursor.line<top+margin) top=t->cursor.line-margin;
-    if (t->cursor.line>top+t->rows-1-margin) top=t->cursor.line-(t->rows-1-margin);
-    set_top(t,top);
+    set_top(t,reveal_line(terminal_top(t),t->cursor.line,t->rows,margin,t->kept));
 }
 
 void terminal_browse(Terminal *t,bool on) {
@@ -501,13 +497,11 @@ TermResult terminal_command(Terminal *t,Command cmd,unsigned count,int margin,bo
     return TERM_DONE;
 }
 
-// Positive lines scroll back. While browsing, the cursor stays inside the view.
+// Positive lines scroll back. While browsing, the cursor stays margin lines inside the view.
 void terminal_wheel(Terminal *t,int lines,int margin) {
     t->scroll=SDL_clamp(t->scroll+lines,0,t->kept);
     if (!t->browsing) return;
-    int top=terminal_top(t), edge=SDL_clamp(margin,0,(t->rows-1)/2);
-    int highest=top+(top>0 ? edge : 0), lowest=top+t->rows-1-(top<t->kept ? edge : 0);
-    t->cursor.line=SDL_clamp(t->cursor.line,highest,SDL_max(highest,lowest));
+    t->cursor.line=line_in_view(t->cursor.line,terminal_top(t),t->rows,margin,t->kept);
     t->cursor.col=t->want;
     clamp_cursor(t);
     if (t->selected) t->end=t->cursor;

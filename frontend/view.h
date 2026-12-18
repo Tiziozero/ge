@@ -62,3 +62,4 @@ void zoom_image(View *v, ImageView *image, Rect box, Command cmd);
 int tab_at(const View *view, float x, float y);
 int entry_at(const View *view, float x, float y);
 void pointer(View *view, float x, float y, bool press);
+Mode pane_mode(const View *v, const Panel *p);

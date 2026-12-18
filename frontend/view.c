@@ -411,16 +411,17 @@ static void prompt(View *v, int w, int h) {
     unsigned accent=tint(v,s->editing ? THEME_ROSE : s->process || !s->status ? THEME_FOAM : THEME_LOVE);
     ui_label(v,header.x,header,status,accent);
     int x=header.x+text_width(ui_font(v),status)+PAD;
-    size_t skip=0, len=strlen(s->command);
+    size_t skip=0, len=strlen(s->command), cursor=SDL_min(s->cursor,len);
     if (s->editing) {
+        // Scroll the line only as far as needed to keep the cursor in view.
         size_t cols=SDL_max(1,(header.x+header.w-x)/v->cell-1);
-        if (len>cols) skip=len-cols;
+        if (cursor>cols) skip=cursor-cols;
         while ((s->command[skip]&0xc0)==0x80) skip++;
     }
     int y=header.y+(header.h-TTF_GetFontHeight(v->font))/2;
     label(v,x,y,s->command+skip,len-skip,tint(v,THEME_TEXT));
     if (s->editing) {
-        int caret=x+text_width(v->font,s->command+skip);
+        int caret=x+span_width(v->font,s->command+skip,cursor-skip);
         fill(v,(Rect){caret,y,2,TTF_GetFontHeight(v->font)},accent);
     }
     SDL_SetRenderClipRect(v->renderer,NULL);
@@ -493,7 +494,7 @@ static void draw_search(View *v, int w, int h) {
     else if (*s->query || s->mode==FIND_FILE) SDL_strlcpy(status,"No results",sizeof status);
     const char *prefix=s->mode==FIND_TEXT ? (s->reverse ? "Find up" : "Find") : s->mode==FIND_FILE ? "Files" : "Grep";
     size_t end=strlen(s->query);
-    Rect box=query_card(v,w,rows,row_height,prefix,s->query,end,end,status);
+    Rect box=query_card(v,w,rows,row_height,prefix,s->query,SDL_min(s->cursor,end),SDL_min(s->anchor,end),status);
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
     TTF_Font *font=ui_font(v);
     Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
@@ -702,11 +703,9 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT);
 
     const char *query=active && v->file_action==ENTRY_FILTER ? v->entry_name : dir->filter;
-    // Keep scroll_margin rows around the selection, as in files, where the list has them.
-    int margin=SDL_clamp(v->keys ? v->keys->scroll_margin : 0,0,SDL_max(0,(rows-1)/2));
-    if (dir->selected-margin<dir->top) dir->top=dir->selected-margin;
-    if (dir->selected+margin>=dir->top+rows) dir->top=dir->selected+margin-rows+1;
-    dir->top=SDL_clamp(dir->top,0,SDL_max(0,dir->count-rows));
+    // Keep scroll_margin rows around the selection, by the same rule as files and terminals.
+    dir->top=reveal_line(dir->top,dir->selected,rows,v->keys ? v->keys->scroll_margin : 0,
+                         SDL_max(0,dir->count-rows));
     Rect row={box.x,content.y-4,box.w,height};
     if (!dir->count)
         ui_label(v,x,row,!dir->total ? "Empty folder" : *query ? "No matches" : "Only hidden files here",subtle);
@@ -837,24 +836,29 @@ static void draw_tabs(View *v, int w) {
     soft_line(v,(Rect){0,v->bar-1,w,1});
 }
 
+// Every pane has the same modes. Files keep theirs in the shared Modal; other panes
+// work it out from their own state, so there is no second copy to fall out of step.
+Mode pane_mode(const View *v, const Panel *p) {
+    switch (p->kind) {
+    case PANEL_TERMINAL: {
+        const Terminal *t=p->terminal;
+        return !t->browsing ? INSERT : !t->selected ? NORMAL : t->whole ? LINES : VISUAL;
+    }
+    case PANEL_EXPLORER: return p->explorer.range ? VISUAL : NORMAL;
+    case PANEL_IMAGE: return NORMAL;
+    default: return v->modal.mode;
+    }
+}
+
 static void draw_status(View *v, Panel *panel, int w, int h) {
     const char *modes[]={"Normal","Insert","Visual","Visual Line"};
     Modal *m=&v->modal;
-    const char *mode=panel->kind==PANEL_EDITOR ? modes[m->mode] : panel_name(panel);
-    if (panel->kind==PANEL_IMAGE) mode="Image";
-    if (panel->kind==PANEL_EXPLORER) mode=panel->explorer.range ? "Select" : "Explorer";
-    // Terminals use the same mode names and colors as files.
-    Mode shown=m->mode;
-    if (panel->kind==PANEL_TERMINAL) {
-        const Terminal *term=panel->terminal;
-        shown=!term->browsing ? INSERT : !term->selected ? NORMAL : term->whole ? LINES : VISUAL;
-        mode=modes[shown];
-    }
-    bool modal=panel->kind==PANEL_EDITOR || panel->kind==PANEL_TERMINAL;
+    Mode shown=pane_mode(v,panel);
+    const char *mode=modes[shown];
     if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "Replace Char" : "Character";
     if (panel->kind==PANEL_EDITOR && m->overwrite) mode="Replace";
     if (v->moving) mode="Move";
-    ThemeRole role=!modal || v->moving || m->seeking ? THEME_ROSE :
+    ThemeRole role=v->moving || m->seeking ? THEME_ROSE :
                    shown==INSERT ? THEME_FOAM : shown==NORMAL ? THEME_IRIS : THEME_GOLD;
     unsigned accent=tint(v,role);
     TTF_Font *font=ui_font(v);

@@ -286,7 +286,7 @@ static int set_keymap(lua_State *L) {
             return luaL_error(L,"duplicate binding for %s %s %s",scope_names[b.scope],lua_tostring(L,2),key);
     }
     if ((size_t)map->count==sizeof map->entries/sizeof map->entries[0])
-        return luaL_error(L,"too many bindings (maximum 512)");
+        return luaL_error(L,"too many bindings (maximum 1024)");
     map->entries[map->count++]=b;
     return 0;
 }

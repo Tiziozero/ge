@@ -72,7 +72,7 @@ typedef struct {
 
 typedef struct { Scope scope; Mode mode; char key[48]; Command command; } Binding;
 typedef struct {
-    Binding entries[512];
+    Binding entries[1024];
     int count, font_size, resize_step;
     bool borderless; /* no title bar or frame from the system */
     int scroll_margin;     /* lines kept between the cursor and the top or bottom edge */
@@ -93,4 +93,5 @@ void selection(const Modal *m, Editor *e, size_t *lo, size_t *hi);
 void normalize(Modal *m, Editor *e);
 size_t word_at(const Document *d, size_t pos, size_t *end);
 size_t word_edge(const char *s, size_t length, size_t pos, bool back);
+int edit_line(char *text, size_t capacity, size_t *cursor, size_t *anchor, const char *typed, Command cmd);
 bool execute(Modal *m, Editor *e, Command cmd);
