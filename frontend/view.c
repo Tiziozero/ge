@@ -426,6 +426,54 @@ static void prompt(View *v, int w, int h) {
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
+// Text with some characters marked, drawn in runs: marked ones in the accent color.
+static int marked_text(View *v, TTF_Font *font, int x, int y, const char *text, size_t n,
+                       const bool *marked, unsigned color, unsigned accent) {
+    size_t start=0;
+    while (start<n) {
+        size_t end=start;
+        while (end<n && marked[end]==marked[start]) end++;
+        // Keep multi-byte characters whole.
+        while (end<n && (text[end]&0xc0)==0x80) end++;
+        text_at(v,font,x,y,text+start,end-start,marked[start] ? accent : color);
+        x+=span_width(font,text+start,end-start);
+        start=end;
+    }
+    return x;
+}
+
+// The floating box at the top used for searching and filtering: its heading, a text field with a
+// caret and optional selection, and a status on the right. Rows of results go below it.
+static Rect query_card(View *v, int w, int rows, int row_height, const char *prefix, const char *text,
+                       size_t cursor, size_t anchor, const char *status) {
+    int width=SDL_min(w-4*MARGIN,680);
+    Rect box={(w-width)/2,v->bar+2*MARGIN,width,v->bar+rows*row_height+(rows ? MARGIN : 0)};
+    Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
+    card(v,box,veil(v,9),border_color(v));
+    TTF_Font *font=ui_font(v);
+    int left=header.x+text_width(font,prefix)+PAD;
+    int status_x=header.x+header.w-text_width(font,status);
+    if (status_x-left<5*v->cell) status_x=header.x+header.w, status="";
+    ui_label(v,header.x,header,prefix,tint(v,THEME_ROSE));
+    ui_label(v,status_x,header,status,tint(v,THEME_SUBTLE));
+    Rect field={left,header.y+6,status_x-left-8,header.h-12};
+    fill(v,(Rect){left-PAD/2,field.y+3,1,field.h-6},border_color(v));
+    Rect input={field.x+6,field.y+1,field.w-12,field.h-2};
+    clip_to(v,input);
+    int line=TTF_GetFontHeight(v->font);
+    int caret=span_width(v->font,text,cursor), mark=span_width(v->font,text,anchor);
+    // Long text stays right-aligned until the caret would leave the field.
+    int x=SDL_min(input.x,input.x+input.w-text_width(v->font,text)-2);
+    x=SDL_max(x,input.x-caret);
+    int y=field.y+(field.h-line)/2;
+    fill(v,(Rect){x+SDL_min(caret,mark),y,SDL_abs(caret-mark),line},tint(v,THEME_SELECTION));
+    label(v,x,y,text,strlen(text),tint(v,THEME_TEXT));
+    fill(v,(Rect){x+caret,y,2,line},tint(v,THEME_ROSE));
+    SDL_SetRenderClipRect(v->renderer,NULL);
+    if (rows) fill(v,(Rect){header.x,header.y+header.h,header.w,1},border_color(v));
+    return box;
+}
+
 static void draw_search(View *v, int w, int h) {
     Search *s=&v->search;
     int total=SDL_GetAtomicInt(&s->count);
@@ -433,65 +481,59 @@ static void draw_search(View *v, int w, int h) {
     int capacity=SDL_clamp((h-2*v->bar-4*MARGIN)/row_height,0,10);
     int rows=SDL_min(total,capacity);
     int first=SDL_max(0,s->selected-rows+1);
-    int width=SDL_min(w-4*MARGIN,680);
-    Rect box={(w-width)/2,v->bar+2*MARGIN,width,v->bar+rows*row_height+(rows ? MARGIN : 0)};
-    Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
-    card(v,box,veil(v,9),border_color(v));
     char status[64]="";
     if (s->mode==FIND_TEXT) {
         if (*s->query && !s->found) SDL_strlcpy(status,"No match",sizeof status);
     } else if (s->failed) SDL_strlcpy(status,"Scan failed",sizeof status);
+    else if (s->mode==GREP_FILES && strlen(s->query)<2) SDL_strlcpy(status,"Type 2 letters",sizeof status);
+    else if (!SDL_GetAtomicInt(&s->listed)) SDL_strlcpy(status,"Listing files...",sizeof status);
     else if (s->thread && !SDL_GetAtomicInt(&s->done)) SDL_strlcpy(status,"Searching...",sizeof status);
     else if (total) SDL_snprintf(status,sizeof status,"%d / %d%s",s->selected+1,total,
                                   total==RESULT_LIMIT ? "+" : "");
     else if (*s->query || s->mode==FIND_FILE) SDL_strlcpy(status,"No results",sizeof status);
     const char *prefix=s->mode==FIND_TEXT ? (s->reverse ? "Find up" : "Find") : s->mode==FIND_FILE ? "Files" : "Grep";
+    size_t end=strlen(s->query);
+    Rect box=query_card(v,w,rows,row_height,prefix,s->query,end,end,status);
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
     TTF_Font *font=ui_font(v);
-    int left=header.x+text_width(font,prefix)+PAD;
-    int status_x=header.x+header.w-text_width(font,status);
-    if (status_x-left<5*v->cell) {
-        status[0]=0;
-        status_x=header.x+header.w;
-    }
-    ui_label(v,header.x,header,prefix,rose);
-    ui_label(v,status_x,header,status,subtle);
-    Rect field={left,header.y+6,status_x-left-8,header.h-12};
-    fill(v,(Rect){left-PAD/2,field.y+3,1,field.h-6},border_color(v));
-    Rect input={field.x+6,field.y+1,field.w-12,field.h-2};
-    clip_to(v,input);
-    int query_width=text_width(v->font,s->query);
-    int x=SDL_min(input.x,input.x+input.w-query_width-2);
-    int y=field.y+(field.h-TTF_GetFontHeight(v->font))/2;
-    label(v,x,y,s->query,strlen(s->query),text);
-    fill(v,(Rect){x+query_width,y,2,TTF_GetFontHeight(v->font)},rose);
-    SDL_SetRenderClipRect(v->renderer,NULL);
-    if (rows) fill(v,(Rect){header.x,header.y+header.h,header.w,1},border_color(v));
+    Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
     Rect result={box.x+6,header.y+header.h+4,box.w-12,row_height};
+    bool marked[1024];
     for (int i=first;i<first+rows;i++,result.y+=row_height) {
         Match *row=&s->hits[i];
+        size_t length=strlen(row->path);
         const char *name=row->path;
         for (const char *p=row->path;*p;p++)
             if (*p=='/' || *p=='\\') name=p+1;
-        char title[1024];
-        if (row->line) SDL_snprintf(title,sizeof title,"%s:%d",name,row->line);
-        else SDL_strlcpy(title,name,sizeof title);
-        if (i==s->selected) {
-            rounded(v,result,6,veil(v,20));
-        }
+        size_t at=(size_t)(name-row->path);
+        // Matched letters show in the accent color: in names for files, in the line for grep.
+        memset(marked,0,sizeof marked);
+        if (s->mode==FIND_FILE && length<sizeof marked) search_marks(s,row->path,marked);
+        if (i==s->selected) rounded(v,result,6,veil(v,20));
         clip_to(v,(Rect){header.x,result.y,header.w,result.h});
-        ui_label(v,header.x,result,title,text);
-        int detail_x=header.x+text_width(font,title)+PAD;
+        int y=result.y+(result.h-TTF_GetFontHeight(font))/2;
+        int x=marked_text(v,font,header.x,y,name,length-at,marked+at,text,rose);
         if (row->line) {
-            ui_label(v,detail_x,result,row->excerpt,subtle);
-            detail_x+=text_width(font,row->excerpt)+PAD;
+            char number[16];
+            SDL_snprintf(number,sizeof number,":%d",row->line);
+            text_at(v,font,x,y,number,strlen(number),text);
+            x+=text_width(font,number)+PAD;
+            bool hit[sizeof row->excerpt]={0};
+            for (int j=row->mark;j<row->mark+row->mark_len;j++) hit[j]=true;
+            x=marked_text(v,font,x,y,row->excerpt,strlen(row->excerpt),hit,subtle,rose);
         }
-        if (name!=row->path)
-            text_at(v,font,detail_x,result.y+(result.h-TTF_GetFontHeight(font))/2,
-                    row->path,(size_t)(name-row->path),subtle);
+        if (at) marked_text(v,font,x+PAD,y,row->path,at,marked,subtle,rose);
         // Clear the clip so the next row's highlight is not cut off.
         SDL_SetRenderClipRect(v->renderer,NULL);
     }
+}
+
+// The explorer filter shares the search box, narrowing the explorer behind it as you type.
+static void draw_filter(View *v, int w, const Explorer *x) {
+    char status[64];
+    if (x->total) SDL_snprintf(status,sizeof status,"%d of %d",x->count,x->total);
+    else status[0]=0;
+    query_card(v,w,0,0,"Filter",v->entry_name,v->entry_cursor,v->entry_anchor,status);
 }
 
 static unsigned terminal_color(View *v,Terminal *t,VTermColor c) {
@@ -660,8 +702,10 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT);
 
     const char *query=active && v->file_action==ENTRY_FILTER ? v->entry_name : dir->filter;
-    if (dir->selected<dir->top) dir->top=dir->selected;
-    if (dir->selected>=dir->top+rows) dir->top=dir->selected-rows+1;
+    // Keep scroll_margin rows around the selection, as in files, where the list has them.
+    int margin=SDL_clamp(v->keys ? v->keys->scroll_margin : 0,0,SDL_max(0,(rows-1)/2));
+    if (dir->selected-margin<dir->top) dir->top=dir->selected-margin;
+    if (dir->selected+margin>=dir->top+rows) dir->top=dir->selected+margin-rows+1;
     dir->top=SDL_clamp(dir->top,0,SDL_max(0,dir->count-rows));
     Rect row={box.x,content.y-4,box.w,height};
     if (!dir->count)
@@ -1004,7 +1048,7 @@ void draw(View *v) {
         Rect divider=t->branches[v->dragging-1].divider;
         fill(v,divider,veil(v,60));
     }
-    if (v->file_action) {
+    if (v->file_action && v->file_action!=ENTRY_FILTER) {
         static const char *captions[]={
             [ENTRY_FILE_IDLE]="",[ENTRY_FILE_CREATE]="New file",[ENTRY_FOLDER_CREATE]="New folder",
             [ENTRY_FILE_RENAME]="Rename to",[ENTRY_FILE_DELETE]="",[ENTRY_FILTER]="Filter",
@@ -1030,6 +1074,7 @@ void draw(View *v) {
     } else draw_status(v,&current->panels[t->focus],w,h);
     if (v->shell.editing || v->shell.visible) prompt(v,w,h);
     if (v->search.mode) draw_search(v,w,h);
+    if (v->file_action==ENTRY_FILTER) draw_filter(v,w,&current->panels[t->focus].explorer);
     if (v->dialog.count) draw_dialog(v,w,h);
     else if (*v->notice) draw_notice(v,w,h);
     SDL_RenderPresent(v->renderer);

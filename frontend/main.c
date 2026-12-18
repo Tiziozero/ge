@@ -503,8 +503,8 @@ static void accept_search(App *a,OpenTarget target) {
         if (hit->line && panel(a)->kind==PANEL_EDITOR) {
             SDL_strlcpy(e->query,s->query,sizeof e->query);
             e->backward=false;
-            if (hit->offset<e->doc.length && !strncmp(e->doc.bytes+hit->offset,s->query,strlen(s->query)))
-                e->caret.cursor=hit->offset;
+            // Grep ignores case for lower-case queries, so trust where it found the match.
+            if (hit->offset<e->doc.length) e->caret.cursor=hit->offset;
             else find_match(e,s->query,false,true);
         }
     }
@@ -1144,8 +1144,11 @@ static Mode input_mode(const View *v,Scope scope,const Panel *p) {
 static void explorer_command(App *a,Command cmd,unsigned count) {
     Tab *t=&page(a)->layout;
     OpenTarget target=cmd==ACCEPT_RIGHT ? OPEN_RIGHT : cmd==ACCEPT_TAB ? OPEN_TAB : OPEN_HERE;
-    char *path=explorer_action(&panel(a)->explorer,cmd,count,
-                               explorer_rows(&a->view,t->boxes[t->focus]));
+    int rows=explorer_rows(&a->view,t->boxes[t->focus]);
+    Explorer *x=&panel(a)->explorer;
+    char *path=explorer_action(x,cmd,count,rows);
+    // Half pages centre the selection, as they do in files.
+    if ((cmd==HALF_DOWN || cmd==HALF_UP) && a->map.center_half_page) x->top=x->selected-rows/2;
     if (path) { open_target(a,path,target); SDL_free(path); }
 }
 static void play_macro(App *a,char letter,unsigned times);
