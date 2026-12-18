@@ -1,4 +1,6 @@
 #include "terminal.h"
+#include <ctype.h>
+#include <limits.h>
 #include <string.h>
 
 static void enqueue(const char *data,size_t length,void *user) {
@@ -17,6 +19,105 @@ static void enqueue(const char *data,size_t length,void *user) {
     t->queued+=length;
 }
 
+
+// History: lines that scroll off the top of the screen are kept in a ring, oldest first.
+static TermLine *history_line(const Terminal *t,int line) {
+    return &t->history[(t->first+line)%t->limit];
+}
+
+static void blank(Terminal *t,VTermScreenCell *c) {
+    SDL_zerop(c);
+    c->width=1;
+    vterm_state_get_default_colors(vterm_obtain_state(t->vt),&c->fg,&c->bg);
+}
+
+static bool empty_cell(const VTermScreenCell *c) {
+    return (!c->chars[0] || c->chars[0]==' ') && VTERM_COLOR_IS_DEFAULT_BG(&c->bg) && !c->attrs.reverse;
+}
+
+// Lines are numbered from the oldest one kept, so dropping it moves every mark up one.
+static void shift_marks(Terminal *t,int lines) {
+    TermPos *marks[]={&t->cursor,&t->anchor,&t->end};
+    for (size_t i=0;i<SDL_arraysize(marks);i++) marks[i]->line=SDL_max(0,marks[i]->line-lines);
+}
+
+static void drop_oldest(Terminal *t) {
+    SDL_free(history_line(t,0)->cells);
+    t->first=(t->first+1)%t->limit;
+    t->kept--;
+    shift_marks(t,1);
+}
+
+static int push_line(int cols,const VTermScreenCell *cells,void *user) {
+    Terminal *t=user;
+    if (t->limit<=0) return 0;
+    int count=cols;
+    while (count && empty_cell(&cells[count-1])) count--;
+    TermCell *copy=count ? SDL_malloc((size_t)count*sizeof *copy) : NULL;
+    if (count && !copy) return 0;
+    for (int i=0;i<count;i++)
+        copy[i]=(TermCell){cells[i].chars[0],cells[i].fg,cells[i].bg,cells[i].attrs.reverse,
+                           (unsigned char)cells[i].width};
+    if (t->kept==t->limit) drop_oldest(t);
+    t->history[(t->first+t->kept)%t->limit]=(TermLine){copy,count};
+    t->kept++;
+    // While looking back, the view stays on the same text as new lines arrive.
+    if (t->scroll>0 || t->browsing) t->scroll=SDL_min(t->scroll+1,t->kept);
+    return 1;
+}
+
+// A taller screen takes back the newest history lines.
+static int pop_line(int cols,VTermScreenCell *cells,void *user) {
+    Terminal *t=user;
+    if (!t->kept) return 0;
+    TermLine *line=history_line(t,t->kept-1);
+    for (int i=0;i<cols;i++) {
+        blank(t,&cells[i]);
+        if (i>=line->count) continue;
+        cells[i].chars[0]=line->cells[i].ch;
+        cells[i].width=(char)SDL_max(1,line->cells[i].width);
+        cells[i].fg=line->cells[i].fg;
+        cells[i].bg=line->cells[i].bg;
+        cells[i].attrs.reverse=line->cells[i].reverse;
+    }
+    SDL_free(line->cells);
+    t->kept--;
+    if (t->scroll>0) t->scroll--;
+    return 1;
+}
+
+static void free_history(Terminal *t) {
+    for (int i=0;i<t->kept;i++) SDL_free(history_line(t,i)->cells);
+    shift_marks(t,t->kept);
+    t->kept=t->first=t->scroll=0;
+}
+
+// Programs clear the history with "clear" (it sends Escape [3J).
+static int clear_history(void *user) {
+    free_history(user);
+    return 1;
+}
+
+// Keep up to this many lines, dropping the oldest when there are more.
+void terminal_limit(Terminal *t,int lines) {
+    if (lines==t->limit) return;
+    TermLine *ring=lines>0 ? SDL_calloc((size_t)lines,sizeof *ring) : NULL;
+    if (lines>0 && !ring) return;
+    int keep=SDL_min(t->kept,SDL_max(lines,0)), dropped=t->kept-keep;
+    for (int i=0;i<t->kept;i++) {
+        TermLine *line=history_line(t,i);
+        if (i<dropped) SDL_free(line->cells);
+        else ring[i-dropped]=*line;
+    }
+    shift_marks(t,dropped);
+    SDL_free(t->history);
+    t->history=ring;
+    t->limit=SDL_max(lines,0);
+    t->first=0;
+    t->kept=keep;
+    t->scroll=SDL_min(t->scroll,keep);
+}
+
 Terminal *terminal_open(int cols,int rows) {
     Terminal *t=SDL_calloc(1,sizeof *t);
     if (!t) return NULL;
@@ -24,11 +125,12 @@ Terminal *terminal_open(int cols,int rows) {
     if (!t->pty) { SDL_free(t); return NULL; }
     t->cols=cols;
     t->rows=rows;
-    t->anchor=-1;
     t->vt=vterm_new(rows,cols);
     vterm_set_utf8(t->vt,1);
     vterm_output_set_callback(t->vt,enqueue,t);
     t->screen=vterm_obtain_screen(t->vt);
+    static const VTermScreenCallbacks keep={.sb_pushline=push_line,.sb_popline=pop_line,.sb_clear=clear_history};
+    vterm_screen_set_callbacks(t->screen,&keep,t);
     vterm_screen_enable_altscreen(t->screen,1);
     vterm_screen_reset(t->screen,1);
     return t;
@@ -37,6 +139,8 @@ Terminal *terminal_open(int cols,int rows) {
 void terminal_close(Terminal *t) {
     if (!t) return;
     pty_close(t->pty);
+    free_history(t);
+    SDL_free(t->history);
     vterm_free(t->vt);
     SDL_free(t->queue);
     SDL_free(t);
@@ -46,7 +150,7 @@ void terminal_size(Terminal *t,int cols,int rows) {
     if (cols==t->cols && rows==t->rows) return;
     t->cols=cols;
     t->rows=rows;
-    t->anchor=-1;
+    t->selected=false;
     t->dragging=false;
     vterm_set_size(t->vt,rows,cols);
     if (t->pty) pty_resize(t->pty,cols,rows);
@@ -79,7 +183,8 @@ bool terminal_poll(Terminal *t) {
 // terminal sends for them, so word jumps and deletes work the way the shell expects.
 void terminal_input(Terminal *t,const char *key,bool text) {
     if (!t->pty) return;
-    t->anchor=-1;
+    t->selected=false;
+    t->scroll=0;
     if (text) {
         while (*key) vterm_keyboard_unichar(t->vt,SDL_StepUTF8(&key,NULL),VTERM_MOD_NONE);
         return;
@@ -128,7 +233,8 @@ void terminal_input(Terminal *t,const char *key,bool text) {
 // Cleans text in place before sending it.
 void terminal_paste(Terminal *t,char *raw) {
     if (!t->pty) return;
-    t->anchor=-1;
+    t->selected=false;
+    t->scroll=0;
     vterm_keyboard_start_paste(t->vt);
     char *out=raw;
     for (char *p=raw;*p;p++) {
@@ -140,21 +246,283 @@ void terminal_paste(Terminal *t,char *raw) {
     vterm_keyboard_end_paste(t->vt);
 }
 
-bool terminal_copy(Terminal *t) {
-    if (t->anchor<0) return false;
-    int lo=SDL_min(t->anchor,t->end),hi=SDL_max(t->anchor,t->end);
-    size_t capacity=(size_t)(hi-lo+1)*(4*VTERM_MAX_CHARS_PER_CELL+1)+1;
-    char *buf=SDL_malloc(capacity);
-    if (!buf) return false;
-    size_t used=0;
-    for (int row=lo/t->cols;row<=hi/t->cols;row++) {
-        if (row!=lo/t->cols) buf[used++]='\n';
-        VTermRect rect={row,row+1,row==lo/t->cols ? lo%t->cols : 0,
-                       row==hi/t->cols ? hi%t->cols+1 : t->cols};
-        used+=vterm_screen_get_text(t->screen,buf+used,capacity-used-1,rect);
+
+int terminal_top(const Terminal *t) {
+    return t->kept-t->scroll;
+}
+
+// A cell anywhere in the history or on the screen. Past the end of a line it is blank.
+void terminal_cell(Terminal *t,int line,int col,VTermScreenCell *out) {
+    blank(t,out);
+    if (line<0 || col<0) return;
+    if (line<t->kept) {
+        TermLine *l=history_line(t,line);
+        if (col>=l->count) return;
+        out->chars[0]=l->cells[col].ch;
+        out->width=(char)SDL_max(1,l->cells[col].width);
+        out->fg=l->cells[col].fg;
+        out->bg=l->cells[col].bg;
+        out->attrs.reverse=l->cells[col].reverse;
+    } else if (line-t->kept<t->rows && col<t->cols)
+        vterm_screen_get_cell(t->screen,(VTermPos){line-t->kept,col},out);
+}
+
+static uint32_t char_at(Terminal *t,int line,int col) {
+    VTermScreenCell cell;
+    terminal_cell(t,line,col,&cell);
+    return cell.chars[0];
+}
+
+// Columns up to the last character that is not a space.
+static int line_length(Terminal *t,int line) {
+    int width=line<t->kept ? history_line(t,line)->count : t->cols;
+    while (width>0) {
+        uint32_t c=char_at(t,line,width-1);
+        if (c && c!=' ') break;
+        width--;
     }
-    buf[used]=0;
+    return width;
+}
+
+// The last line worth moving to: the shell's cursor, or text written below it.
+static int last_line(Terminal *t) {
+    VTermPos caret;
+    vterm_state_get_cursorpos(vterm_obtain_state(t->vt),&caret);
+    for (int row=t->rows-1;row>caret.row;row--)
+        if (line_length(t,t->kept+row)) return t->kept+row;
+    return t->kept+SDL_clamp(caret.row,0,t->rows-1);
+}
+
+static bool before(TermPos a,TermPos b) {
+    return a.line<b.line || (a.line==b.line && a.col<b.col);
+}
+
+bool terminal_chosen(const Terminal *t,int line,int col) {
+    if (!t->selected) return false;
+    TermPos lo=before(t->end,t->anchor) ? t->end : t->anchor;
+    TermPos hi=before(t->end,t->anchor) ? t->anchor : t->end;
+    if (line<lo.line || line>hi.line) return false;
+    if (t->whole) return true;
+    return (line>lo.line || col>=lo.col) && (line<hi.line || col<=hi.col);
+}
+
+bool terminal_copy(Terminal *t) {
+    if (!t->selected) return false;
+    TermPos lo=before(t->end,t->anchor) ? t->end : t->anchor;
+    TermPos hi=before(t->end,t->anchor) ? t->anchor : t->end;
+    size_t capacity=1;
+    for (int line=lo.line;line<=hi.line;line++) capacity+=4*(size_t)line_length(t,line)+1;
+    char *buf=SDL_malloc(capacity), *out=buf;
+    if (!buf) return false;
+    for (int line=lo.line;line<=hi.line;line++) {
+        if (line>lo.line) *out++='\n';
+        int length=line_length(t,line);
+        int from=t->whole || line>lo.line ? 0 : lo.col;
+        int to=t->whole || line<hi.line ? length-1 : SDL_min(hi.col,length-1);
+        for (int col=from;col<=to;col++) {
+            uint32_t c=char_at(t,line,col);
+            if (c==UINT32_MAX) continue; /* the right half of a wide character */
+            out=SDL_UCS4ToUTF8(c ? c : ' ',out);
+        }
+    }
+    *out=0;
     bool ok=SDL_SetClipboardText(buf);
     SDL_free(buf);
     return ok;
+}
+
+// Scrollback: move a cursor over the history and the screen with editing keys.
+
+static void clamp_cursor(Terminal *t) {
+    t->cursor.line=SDL_clamp(t->cursor.line,0,last_line(t));
+    int length=SDL_min(line_length(t,t->cursor.line),t->cols);
+    t->cursor.col=SDL_clamp(t->cursor.col,0,SDL_max(0,length-1));
+}
+
+static void set_top(Terminal *t,int top) {
+    t->scroll=t->kept-SDL_clamp(top,0,t->kept);
+}
+
+// Scroll so the cursor shows, with margin lines above and below it where there are any.
+static void reveal(Terminal *t,int margin) {
+    margin=SDL_clamp(margin,0,(t->rows-1)/2);
+    int top=terminal_top(t);
+    if (t->cursor.line<top+margin) top=t->cursor.line-margin;
+    if (t->cursor.line>top+t->rows-1-margin) top=t->cursor.line-(t->rows-1-margin);
+    set_top(t,top);
+}
+
+void terminal_browse(Terminal *t,bool on) {
+    t->browsing=on;
+    t->selected=false;
+    if (!on) {
+        t->scroll=0;
+        return;
+    }
+    // Start at the shell's cursor, or in the middle of the view when scrolled back.
+    VTermPos caret;
+    vterm_state_get_cursorpos(vterm_obtain_state(t->vt),&caret);
+    if (t->scroll) t->cursor=(TermPos){terminal_top(t)+t->rows/2,0};
+    else t->cursor=(TermPos){t->kept+caret.row,caret.col};
+    clamp_cursor(t);
+    t->want=t->cursor.col;
+}
+
+// Words are letters, digits and underscores, or runs of other signs. Big words are split by spaces only.
+static int kind(Terminal *t,TermPos p,bool big) {
+    uint32_t c=char_at(t,p.line,p.col);
+    if (!c || c==' ') return 0;
+    if (big || c>=128) return 1;
+    return isalnum((int)c) || c=='_' ? 1 : 2;
+}
+
+// Lines continue into the next one, the way text wraps on screen.
+static bool step(Terminal *t,TermPos *p,bool forward) {
+    if (forward) {
+        if (p->col+1<t->cols) p->col++;
+        else if (p->line<last_line(t)) *p=(TermPos){p->line+1,0};
+        else return false;
+    } else {
+        if (p->col>0) p->col--;
+        else if (p->line>0) *p=(TermPos){p->line-1,t->cols-1};
+        else return false;
+    }
+    return true;
+}
+
+static void word_motion(Terminal *t,TermPos *p,Command cmd) {
+    bool big=cmd==BIG_WORD || cmd==BIG_BACK || cmd==BIG_END;
+    TermPos q;
+    if (cmd==WORD_F || cmd==BIG_WORD || cmd==WORD_RIGHT) {
+        int c=kind(t,*p,big);
+        if (c) while (kind(t,*p,big)==c) if (!step(t,p,true)) return;
+        while (!kind(t,*p,big)) if (!step(t,p,true)) return;
+    } else if (cmd==WORD_END || cmd==BIG_END) {
+        if (!step(t,p,true)) return;
+        while (!kind(t,*p,big)) if (!step(t,p,true)) return;
+        int c=kind(t,*p,big);
+        for (q=*p; step(t,&q,true) && kind(t,q,big)==c; ) *p=q;
+    } else {
+        if (!step(t,p,false)) return;
+        while (!kind(t,*p,big)) if (!step(t,p,false)) return;
+        int c=kind(t,*p,big);
+        for (q=*p; step(t,&q,false) && kind(t,q,big)==c; ) *p=q;
+    }
+}
+
+static int first_text(Terminal *t,int line) {
+    int length=line_length(t,line), col=0;
+    while (col<length && char_at(t,line,col)==' ') col++;
+    return col<length ? col : 0;
+}
+
+TermResult terminal_command(Terminal *t,Command cmd,unsigned count,int margin,bool center) {
+    if (!t->browsing) return TERM_IGNORED;
+    int times=count ? (int)SDL_min(count,100000u) : 1;
+    int top=terminal_top(t), edge=SDL_clamp(margin,0,(t->rows-1)/2);
+    TermPos at=t->cursor;
+    bool vertical=false, half=false;
+    switch (cmd) {
+    case MOVE_LEFT: at.col-=times; break;
+    case MOVE_RIGHT: at.col+=times; break;
+    case MOVE_UP: case MOVE_DOWN:
+        at.line+=cmd==MOVE_DOWN ? times : -times;
+        at.col=t->want;
+        vertical=true;
+        break;
+    case START: at.col=0; break;
+    case LINE_TEXT: at.col=first_text(t,at.line); break;
+    case SMART_HOME: at.col=at.col==first_text(t,at.line) ? 0 : first_text(t,at.line); break;
+    case FINISH:
+        at.col=INT_MAX;
+        t->want=INT_MAX;
+        vertical=true;
+        break;
+    case WORD_F: case BACK_WORD: case WORD_END: case BIG_WORD: case BIG_BACK: case BIG_END:
+    case WORD_LEFT: case WORD_RIGHT:
+        while (times--) word_motion(t,&at,cmd);
+        break;
+    case FIRST_LINE: case TOP_OF_FILE:
+        at=(TermPos){cmd==FIRST_LINE && count ? times-1 : 0,0};
+        break;
+    case LAST_LINE: case END_OF_FILE:
+        at=(TermPos){cmd==LAST_LINE && count ? times-1 : last_line(t),0};
+        break;
+    case SCREEN_TOP: at=(TermPos){top+(top>0 ? edge : 0),0}; break;
+    case SCREEN_BOTTOM: at=(TermPos){top+t->rows-1-(top<t->kept ? edge : 0),0}; break;
+    case HALF_DOWN: case HALF_UP:
+        at.line+=SDL_max(t->rows/2,1)*times*(cmd==HALF_DOWN ? 1 : -1);
+        at.col=t->want;
+        vertical=half=true;
+        break;
+    case CENTER_VIEW:
+        set_top(t,t->cursor.line-t->rows/2);
+        return TERM_DONE;
+    case SELECT_CHAR: case SELECT_LINE: {
+        bool whole=cmd==SELECT_LINE;
+        if (t->selected && t->whole==whole) t->selected=false;
+        else {
+            if (!t->selected) t->anchor=t->cursor;
+            t->selected=true;
+            t->whole=whole;
+            t->end=t->cursor;
+        }
+        return TERM_DONE;
+    }
+    case YANK: case YANK_LINE: case COPY_OS: case CUT_OS: {
+        // Without a selection, copy the line the cursor is on.
+        if (!t->selected || cmd==YANK_LINE) {
+            t->anchor=t->end=t->cursor;
+            t->end.line+=times-1;
+            t->whole=t->selected=true;
+        }
+        bool ok=terminal_copy(t);
+        t->selected=false;
+        return ok ? TERM_COPIED : TERM_COPY_FAILED;
+    }
+    case ESCAPE:
+        if (t->selected) t->selected=false;
+        else terminal_browse(t,false);
+        return TERM_DONE;
+    case ENTER_INSERT: case APPEND: case INDENT_INSERT: case END_INSERT:
+        terminal_browse(t,false);
+        return TERM_DONE;
+    default: return TERM_IGNORED;
+    }
+    int old=t->cursor.line;
+    t->cursor=at;
+    clamp_cursor(t);
+    if (!vertical) t->want=t->cursor.col;
+    if (t->selected) t->end=t->cursor;
+    // Half pages put the cursor in the middle, or move the view as far as the cursor went.
+    if (half && center) set_top(t,t->cursor.line-t->rows/2);
+    else if (half) set_top(t,top+t->cursor.line-old);
+    reveal(t,margin);
+    return TERM_DONE;
+}
+
+// Positive lines scroll back. While browsing, the cursor stays inside the view.
+void terminal_wheel(Terminal *t,int lines,int margin) {
+    t->scroll=SDL_clamp(t->scroll+lines,0,t->kept);
+    if (!t->browsing) return;
+    int top=terminal_top(t), edge=SDL_clamp(margin,0,(t->rows-1)/2);
+    int highest=top+(top>0 ? edge : 0), lowest=top+t->rows-1-(top<t->kept ? edge : 0);
+    t->cursor.line=SDL_clamp(t->cursor.line,highest,SDL_max(highest,lowest));
+    t->cursor.col=t->want;
+    clamp_cursor(t);
+    if (t->selected) t->end=t->cursor;
+}
+
+// A press starts a selection at a cell on screen; dragging extends it. While browsing it also moves the cursor.
+void terminal_point(Terminal *t,int row,int col,bool press) {
+    TermPos at={terminal_top(t)+SDL_clamp(row,0,t->rows-1),SDL_clamp(col,0,t->cols-1)};
+    if (press) {
+        t->anchor=at;
+        t->selected=t->whole=false;
+    } else t->selected=at.line!=t->anchor.line || at.col!=t->anchor.col;
+    t->end=at;
+    if (!t->browsing) return;
+    t->cursor=at;
+    clamp_cursor(t);
+    t->want=t->cursor.col;
 }

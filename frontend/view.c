@@ -513,20 +513,19 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
     terminal_size(t,cols,visible_rows(v,box));
     VTermPos caret;
     vterm_state_get_cursorpos(vterm_obtain_state(t->vt),&caret);
+    int top=terminal_top(t);
     for (int r=0;r<t->rows;r++) {
-        int y=content.y+r*v->height;
+        int y=content.y+r*v->height, line=top+r;
         char run[1024];
         int first=0;
         unsigned color=tint(v,THEME_TEXT);
         size_t used=0;
         for (int c=0;c<=cols;c++) {
             VTermScreenCell cell={0};
-            if (c<cols) vterm_screen_get_cell(t->screen,(VTermPos){r,c},&cell);
+            if (c<cols) terminal_cell(t,line,c,&cell);
             unsigned fg=terminal_color(v,t,cell.fg),bg=terminal_color(v,t,cell.bg);
             if (cell.attrs.reverse) { unsigned tmp=fg; fg=bg; bg=tmp; }
-            int at=r*cols+c;
-            if (t->anchor>=0 && at>=SDL_min(t->anchor,t->end) && at<=SDL_max(t->anchor,t->end))
-                bg=tint(v,THEME_SELECTION);
+            if (terminal_chosen(t,line,c)) bg=tint(v,THEME_SELECTION);
             bool blank=!cell.chars[0] || cell.chars[0]==UINT32_MAX;
             if (used && (blank || color!=fg || used+4*VTERM_MAX_CHARS_PER_CELL>=sizeof run)) {
                 label(v,content.x+first*v->cell,y,run,used,color);
@@ -535,8 +534,11 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
             if (c==cols) break;
             int x=content.x+c*v->cell;
             if (bg!=tint(v,THEME_BASE)) fill(v,(Rect){x,y-2,v->cell,v->height},bg);
-            if (active && r==caret.row && c==caret.col)
+            // The shell's cursor is a bar; the scrollback cursor is underlined, as in Normal mode.
+            if (active && !t->browsing && line==t->kept+caret.row && c==caret.col)
                 fill(v,(Rect){x,y,2,v->height-4},tint(v,THEME_ROSE));
+            if (active && t->browsing && line==t->cursor.line && c==t->cursor.col)
+                fill(v,(Rect){x,y+v->height-4,v->cell,2},tint(v,THEME_ROSE));
             if (blank) continue;
             if (!used) { first=c; color=fg; }
             for (int j=0;j<VTERM_MAX_CHARS_PER_CELL && cell.chars[j];j++)
@@ -797,11 +799,19 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     const char *mode=panel->kind==PANEL_EDITOR ? modes[m->mode] : panel_name(panel);
     if (panel->kind==PANEL_IMAGE) mode="Image";
     if (panel->kind==PANEL_EXPLORER) mode=panel->explorer.range ? "Select" : "Explorer";
+    // Terminals use the same mode names and colors as files.
+    Mode shown=m->mode;
+    if (panel->kind==PANEL_TERMINAL) {
+        const Terminal *term=panel->terminal;
+        shown=!term->browsing ? INSERT : !term->selected ? NORMAL : term->whole ? LINES : VISUAL;
+        mode=modes[shown];
+    }
+    bool modal=panel->kind==PANEL_EDITOR || panel->kind==PANEL_TERMINAL;
     if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "Replace Char" : "Character";
     if (panel->kind==PANEL_EDITOR && m->overwrite) mode="Replace";
     if (v->moving) mode="Move";
-    ThemeRole role=panel->kind!=PANEL_EDITOR || v->moving || m->seeking ? THEME_ROSE :
-                   m->mode==INSERT ? THEME_FOAM : m->mode==NORMAL ? THEME_IRIS : THEME_GOLD;
+    ThemeRole role=!modal || v->moving || m->seeking ? THEME_ROSE :
+                   shown==INSERT ? THEME_FOAM : shown==NORMAL ? THEME_IRIS : THEME_GOLD;
     unsigned accent=tint(v,role);
     TTF_Font *font=ui_font(v);
     int height=SDL_min(v->bar-8,TTF_GetFontHeight(font)+8);
@@ -828,6 +838,9 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
         int wide=panel->image.texture->w, high=panel->image.texture->h;
         if (panel->image.scale>0) SDL_snprintf(info,sizeof info,"%d × %d   %.0f%%",wide,high,100*panel->image.scale);
         else SDL_snprintf(info,sizeof info,"%d × %d",wide,high);
+    } else if (panel->kind==PANEL_TERMINAL && panel->terminal->scroll) {
+        int up=panel->terminal->scroll;
+        SDL_snprintf(info,sizeof info,"%d line%s up",up,up==1 ? "" : "s");
     } else if (panel->kind==PANEL_EXPLORER) {
         static const char *orders[]={"By name","By date","By size"};
         const Explorer *dir=&panel->explorer;
@@ -1045,11 +1058,9 @@ void pointer(View *v, float x, float y, bool press) {
     if (!press) {
         Panel *item=&current->panels[t->focus];
         if (item->kind==PANEL_TERMINAL && item->terminal->dragging) {
-            Terminal *term=item->terminal;
             Rect content=pane_content(v,t->boxes[t->focus]);
-            int row=SDL_clamp(((int)y-content.y)/v->height,0,term->rows-1);
-            int col=SDL_clamp(((int)x-content.x)/v->cell,0,term->cols-1);
-            term->end=row*term->cols+col;
+            int row=(int)SDL_floorf((y-content.y)/v->height), col=(int)SDL_floorf((x-content.x)/v->cell);
+            terminal_point(item->terminal,row,col,false);
         }
         return;
     }
@@ -1060,9 +1071,10 @@ void pointer(View *v, float x, float y, bool press) {
         if (y<r.y+heading_height(v,r)) return;
         if (current->panels[i].kind==PANEL_TERMINAL) {
             Terminal *term=current->panels[i].terminal;
+            Rect content=pane_content(v,r);
+            int row=(int)SDL_floorf((y-content.y)/v->height), col=(int)SDL_floorf((x-content.x)/v->cell);
             term->dragging=true;
-            pointer(v,x,y,false);
-            term->anchor=term->end;
+            terminal_point(term,row,col,true);
             return;
         }
         if (current->panels[i].kind!=PANEL_EDITOR) return;

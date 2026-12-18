@@ -68,6 +68,7 @@ static bool poll_terminals(App *a) {
             Panel *item=&p->panels[j];
             if (item->kind!=PANEL_TERMINAL) continue;
             Terminal *term=item->terminal;
+            terminal_limit(term,a->map.scrollback);
             if (terminal_poll(term) && i==a->ws.active) changed=true;
             if (term->pty) running=true;
         }
@@ -1133,8 +1134,10 @@ static Scope input_scope(const View *v,PanelKind kind) {
     }
 }
 
-static Mode input_mode(const View *v,Scope scope) {
+static Mode input_mode(const View *v,Scope scope,const Panel *p) {
     if (scope==S_FILE) return v->modal.mode==LINES ? VISUAL : v->modal.mode;
+    // A terminal types into the shell in Insert, and moves over its scrollback in Normal.
+    if (scope==S_TERMINAL) return p->terminal->browsing ? NORMAL : INSERT;
     if (scope==S_SEARCH || scope==S_COMMAND || scope==S_FILENAME || scope==S_FILTER) return INSERT;
     return NORMAL;
 }
@@ -1157,7 +1160,7 @@ static void dispatch(App *a, const char *name, bool printable) {
     Shell *shell=&a->view.shell;
     Search *s=&a->view.search;
     Scope scope=input_scope(&a->view,old->kind);
-    Mode mode=input_mode(&a->view,scope);
+    Mode mode=input_mode(&a->view,scope,old);
     const char *token=printable && !strcmp(name," ") ? "Space" :
                       printable && !strcmp(name,",") ? "Comma" : name;
     Command cmd=lookup(&a->map,scope,mode,token);
@@ -1205,6 +1208,28 @@ static void dispatch(App *a, const char *name, bool printable) {
         return;
     }
     if (scope==S_FILE && (cmd==COPY_OS || cmd==CUT_OS)) { copy_editor(a,cmd==CUT_OS); return; }
+    if (scope==S_TERMINAL && old->terminal->browsing && cmd!=PASTE) {
+        // Scrollback: digits give a count, as in Normal mode, and letters never reach the shell.
+        if (printable && name[0]>='0' && name[0]<='9' && !name[1] &&
+            (cmd==NONE || (m->count && name[0]=='0' && cmd==START))) {
+            m->count=SDL_min(9999u,m->count*10+(unsigned)(name[0]-'0'));
+            return;
+        }
+        unsigned count=m->count;
+        m->count=0;
+        TermResult result=terminal_command(old->terminal,cmd,count,a->map.scroll_margin,a->map.center_half_page);
+        if (result==TERM_COPIED) SDL_strlcpy(a->view.hint,"Copied",sizeof a->view.hint);
+        if (result==TERM_COPY_FAILED) error(a,SDL_GetError());
+        // Anything else that is not a workspace command does nothing here.
+        if (result!=TERM_IGNORED || cmd<COMMAND_LINE || cmd==TERM_ENTER || cmd==NONE) return;
+    }
+    // From Insert, go to Normal, or straight to Visual with the selection starting at the prompt.
+    if (scope==S_TERMINAL && !old->terminal->browsing &&
+        (cmd==ESCAPE || cmd==SELECT_CHAR || cmd==SELECT_LINE)) {
+        terminal_browse(old->terminal,true);
+        if (cmd!=ESCAPE) terminal_command(old->terminal,cmd,0,a->map.scroll_margin,a->map.center_half_page);
+        return;
+    }
     if (scope==S_TERMINAL && (cmd==COPY_OS || cmd==CUT_OS)) {
         // Terminal output cannot be removed, so cut copies it.
         SDL_strlcpy(a->view.hint,terminal_copy(old->terminal) ? "Selection copied" :
@@ -1218,6 +1243,7 @@ static void dispatch(App *a, const char *name, bool printable) {
     if (scope==S_TERMINAL && (cmd==NONE || cmd==TERM_ENTER || cmd==PASTE)) {
         Terminal *term=old->terminal;
         term->readline=a->map.readline_words;
+        if (term->browsing) terminal_browse(term,false);
         if (cmd==TERM_ENTER && !term->pty) {
             Terminal *next=terminal_open(term->cols,term->rows);
             if (next) { terminal_close(term); old->terminal=next; }
@@ -1592,7 +1618,7 @@ static void key(App *a, SDL_KeyboardEvent k) {
                  (k.mod & SDL_KMOD_SHIFT) ? "Shift+" : "",name);
     if (ctrl && k.repeat) {
         Scope scope=input_scope(&a->view,panel(a)->kind);
-        Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope),token);
+        Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope,panel(a)),token);
         // Holding Ctrl repeats only keys that are safe to repeat, and every key a terminal gets.
         bool editing=(repeat>=ERASE_WORD && repeat<=WORD_RIGHT) || repeat==UNDO_EDIT || repeat==REDO_EDIT;
         if (repeat!=HALF_DOWN && repeat!=HALF_UP && repeat!=ZOOM_IN && repeat!=ZOOM_OUT &&
@@ -1614,7 +1640,7 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
                  mods & SDL_KMOD_ALT ? "Alt+" : "",
                  mods & SDL_KMOD_SHIFT ? "Shift+" : "",(unsigned)button.button);
     Scope scope=input_scope(v,panel(a)->kind);
-    Command click=lookup(&a->map,scope,input_mode(v,scope),token);
+    Command click=lookup(&a->map,scope,input_mode(v,scope,panel(a)),token);
     bool toggling=click==POINTER_TOGGLE, extending=click==POINTER_RANGE;
     if (click!=POINTER_SELECT && click!=POINTER_MOVE && !toggling && !extending) {
         if (click!=NONE) dispatch(a,token,false);
@@ -1678,6 +1704,7 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     if (item->kind==PANEL_EXPLORER)
         explorer_action(&item->explorer,lines>0 ? MOVE_UP : MOVE_DOWN,(unsigned)amount,0);
     else if (item->kind==PANEL_IMAGE) item->image.pan_y-=lines*16;
+    else if (item->kind==PANEL_TERMINAL) terminal_wheel(item->terminal,lines,a->map.scroll_margin);
     else if (item->kind==PANEL_EDITOR) {
         half_page(&item->editor,2*amount,lines<0);
         if (index==tab->focus) normalize(&v->modal,&item->editor);

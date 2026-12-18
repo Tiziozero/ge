@@ -18,6 +18,9 @@ ge.set("scroll_margin", 8)
 ge.set("center_half_page", true)
 ge.set("auto_indent", true)
 
+-- Lines a terminal keeps after they scroll off the top, for scrolling back (0 keeps none).
+ge.set("terminal_scrollback", 10000)
+
 -- What the terminal sends for Ctrl+Backspace and Ctrl+Delete (delete a word), since shells
 -- don't agree: "windows" for PowerShell, "readline" for bash, zsh and fish (readline is the
 -- line editor bash uses; the others copy its keys). Leave it out to pick by system.
@@ -362,9 +365,56 @@ map("image", "normal", "x", "cut")
 map("image", "normal", "Y", "copy_path")
 map("image", "normal", ":", "command")
 
--- Terminal: keys with no binding go straight to the shell, with Ctrl, Alt and Shift.
--- Holding Ctrl repeats them. Return sends Enter, or restarts a shell that has exited.
-map("terminal", "normal", "Return", "terminal_enter")
+-- Terminal. In Insert, keys with no binding go straight to the shell, with Ctrl, Alt and Shift,
+-- and holding Ctrl repeats them. Return sends Enter, or restarts a shell that has exited.
+map("terminal", "insert", "Return", "terminal_enter")
+
+-- Terminals have modes like files: Insert types into the shell, Normal moves a cursor over
+-- everything it has printed, Visual selects. i, a, I or A go back to Insert.
+-- The mouse wheel scrolls back without leaving Insert; typing anything returns to the bottom.
+map("terminal", "insert", "Alt+Shift+n", "normal")
+map("terminal", "insert", "Alt+Shift+v", "visual")
+map("terminal", "normal", "Escape", "normal") -- clears a selection, then goes back to typing
+map("terminal", "normal", "i", "insert")
+map("terminal", "normal", "a", "append")
+map("terminal", "normal", "I", "insert_indent")
+map("terminal", "normal", "A", "append_end")
+map("terminal", "normal", "h", "left")
+map("terminal", "normal", "j", "down")
+map("terminal", "normal", "k", "up")
+map("terminal", "normal", "l", "right")
+map("terminal", "normal", "Left", "left")
+map("terminal", "normal", "Down", "down")
+map("terminal", "normal", "Up", "up")
+map("terminal", "normal", "Right", "right")
+map("terminal", "normal", "w", "word")
+map("terminal", "normal", "b", "back_word")
+map("terminal", "normal", "e", "word_end")
+map("terminal", "normal", "W", "big_word")
+map("terminal", "normal", "B", "big_back_word")
+map("terminal", "normal", "E", "big_word_end")
+map("terminal", "normal", "Ctrl+Left", "word_left")
+map("terminal", "normal", "Ctrl+Right", "word_right")
+map("terminal", "normal", "0", "line_start")
+map("terminal", "normal", "^", "line_text")
+map("terminal", "normal", "$", "line_end")
+map("terminal", "normal", "Home", "smart_home")
+map("terminal", "normal", "End", "line_end")
+map("terminal", "normal", "g,g", "first_line")
+map("terminal", "normal", "G", "last_line")
+map("terminal", "normal", "Ctrl+Home", "file_start")
+map("terminal", "normal", "Ctrl+End", "file_end")
+map("terminal", "normal", "H", "screen_top")
+map("terminal", "normal", "L", "screen_bottom")
+map("terminal", "normal", "Alt+d", "half_down")
+map("terminal", "normal", "Alt+u", "half_up")
+map("terminal", "normal", "PageDown", "half_down")
+map("terminal", "normal", "PageUp", "half_up")
+map("terminal", "normal", "Alt+z", "center_view")
+map("terminal", "normal", "v", "visual")
+map("terminal", "normal", "V", "visual_line")
+map("terminal", "normal", "y", "yank")      -- copies the selection, or the line without one
+map("terminal", "normal", "Y", "yank_line")
 
 -- Search: current file, file finder and grep results.
 map("search", "insert", "Escape", "cancel")
@@ -449,3 +499,5 @@ map("explorer", "normal", "n", "find_next")
 map("explorer", "normal", "N", "find_prev")
 map("explorer", "normal", "Alt+f", "filter")
 map("filename", "insert", "Tab", "tab")
+
+map("terminal", "insert", "Ctrl+b,[", "normal")

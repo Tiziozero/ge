@@ -82,6 +82,10 @@ static int set_option(lua_State *L) {
         luaL_checktype(L,2,LUA_TBOOLEAN);
         if (!strcmp(name,"auto_indent")) map->auto_indent=lua_toboolean(L,2);
         else map->center_half_page=lua_toboolean(L,2);
+    } else if (!strcmp(name,"terminal_scrollback")) {
+        lua_Integer value=luaL_checkinteger(L,2);
+        luaL_argcheck(L,value>=0 && value<=1000000,2,"terminal_scrollback must be 0..1000000");
+        map->scrollback=(int)value;
     } else if (!strcmp(name,"scroll_margin")) {
         lua_Integer value=luaL_checkinteger(L,2);
         luaL_argcheck(L,value>=0 && value<=100,2,"scroll_margin must be 0..100");
@@ -327,7 +331,8 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
     bool readline=true;
 #endif
     ConfigLoad load={.map={.font_size=16,.resize_step=24,.theme=rose_pine,.scroll_margin=8,
-                           .center_half_page=true,.auto_indent=true,.readline_words=readline},
+                           .center_half_page=true,.auto_indent=true,.readline_words=readline,
+                           .scrollback=10000},
                      .source=source,.base=base,.length=length};
     lua_State *L=luaL_newstate();
     if (!L) {

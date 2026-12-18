@@ -79,6 +79,7 @@ typedef struct {
     bool center_half_page; /* half-page moves put the cursor in the middle of the pane */
     bool auto_indent;      /* a new line starts with the indent of the one before */
     bool readline_words;   /* terminal word keys: true for bash/zsh/fish, false for PowerShell */
+    int scrollback;        /* terminal lines kept after they scroll off the top */
     char font[1024];
     Theme theme;
     Wallpaper wallpaper;
