@@ -90,7 +90,7 @@ void pty_close(Pty *p) {
     SDL_free(p);
 }
 
-Pty *pty_open(int cols,int rows) {
+Pty *pty_open(int cols,int rows,const char *dir) {
     Pty *p=SDL_calloc(1,sizeof *p);
     if (!p) return NULL;
     HANDLE in=NULL,out=NULL;
@@ -99,6 +99,8 @@ Pty *pty_open(int cols,int rows) {
     SIZE_T size=0;
     bool initialized=false, ok=false;
     DWORD code=0;
+    wchar_t *cwd=dir ? (wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",dir,SDL_strlen(dir)+1) : NULL;
+    if (dir && !cwd) { SDL_free(p); return NULL; }
     wchar_t command[32768];
     DWORD len=GetEnvironmentVariableW(L"GE_SHELL",command,32768);
     if (len>=32768) { code=ERROR_BUFFER_OVERFLOW; goto cleanup; }
@@ -130,9 +132,10 @@ Pty *pty_open(int cols,int rows) {
     if (!UpdateProcThreadAttribute(start.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                    p->console,sizeof(HPCON),NULL,NULL)) goto cleanup;
     ok=CreateProcessW(NULL,command,NULL,NULL,FALSE,EXTENDED_STARTUPINFO_PRESENT,
-                      NULL,NULL,&start.StartupInfo,&proc);
+                      NULL,cwd,&start.StartupInfo,&proc);
 cleanup:
     if (!ok && !code) code=GetLastError();
+    SDL_free(cwd);
     if (initialized) DeleteProcThreadAttributeList(start.lpAttributeList);
     SDL_free(start.lpAttributeList);
     if (in) CloseHandle(in);
@@ -180,6 +183,7 @@ int pty_receive(Pty *p,char *bytes,int capacity) {
 #include "pty_backend.h"
 #include <fcntl.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -193,24 +197,36 @@ int pty_receive(Pty *p,char *bytes,int capacity) {
 
 struct Pty { int fd; pid_t child; };
 
-Pty *pty_open(int cols,int rows) {
+Pty *pty_open(int cols,int rows,const char *dir) {
     Pty *p=SDL_calloc(1,sizeof *p);
     if (!p) return NULL;
     struct winsize size={.ws_col=cols,.ws_row=rows};
     const char *shell=getenv("GE_SHELL");
     if (!shell || !*shell) shell=getenv("SHELL");
     if (!shell || !*shell) shell=access("/bin/bash",X_OK)==0 ? "/bin/bash" : "/bin/sh";
+    int folder=dir ? open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC) : -1;
+    if (dir && folder<0) {
+        SDL_SetError("Cannot open terminal folder: %s",strerror(errno));
+        SDL_free(p);
+        return NULL;
+    }
     p->child=forkpty(&p->fd,NULL,NULL,&size);
     if (!p->child) {
+        if (folder>=0) {
+            if (fchdir(folder)<0) { perror("terminal folder"); _exit(126); }
+            close(folder);
+        }
         setenv("TERM","xterm-256color",1);
         execlp(shell,shell,"-i",(char *)NULL);
         _exit(127);
     }
     if (p->child<0) {
         SDL_SetError("forkpty failed: %s",strerror(errno));
+        if (folder>=0) close(folder);
         SDL_free(p);
         return NULL;
     }
+    if (folder>=0) close(folder);
     fcntl(p->fd,F_SETFD,FD_CLOEXEC);
     fcntl(p->fd,F_SETFL,O_NONBLOCK);
     return p;

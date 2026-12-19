@@ -292,22 +292,63 @@ static bool swap_case(Modal *m, Editor *e, size_t lo, size_t hi) {
     return ok;
 }
 
-// Use tabs where the file already does, otherwise four spaces. A selection stays, ready for more.
+static const char indent_unit[]="    ";
+enum { INDENT_WIDTH=sizeof indent_unit-1 };
+
+static bool closer(char c) { return c=='}' || c==')' || c==']'; }
+
+static size_t less_indent(size_t n) { return n>INDENT_WIDTH ? n-INDENT_WIDTH : 0; }
+
+// Leading closing brackets have already shifted their own line to the left.
+static size_t after_indent(const Document *d,size_t end) {
+    size_t at=indent_end(d,end), n=column(d,at);
+    while (at<end && closer(d->bytes[at])) at++;
+    for (;at<end;at++) {
+        char c=d->bytes[at];
+        if (c=='{' || c=='(' || c=='[') n+=INDENT_WIDTH;
+        else if (closer(c)) n=less_indent(n);
+    }
+    return n;
+}
+
+bool type_insert_text(Editor *e,const char *text,bool auto_indent,bool overwrite) {
+    Document *d=&e->doc;
+    size_t pos=focused(e)->cursor;
+    size_t end=overwrite && pos<line_end(d,pos) ? next_char(d,pos) : pos;
+    if (auto_indent && closer(*text)) {
+        size_t start=line_start(d,pos), indent=indent_end(d,pos), at=indent;
+        while (at<pos && closer(d->bytes[at])) at++;
+        if (at==pos && indent>start) {
+            size_t n=column(d,indent), i=0;
+            while (closer(text[i])) { n=less_indent(n); i++; }
+            size_t prefix=pos-indent, len=strlen(text);
+            char *line=malloc(n+prefix+len+1);
+            if (!line) return false;
+            memset(line,' ',n);
+            memcpy(line+n,d->bytes+indent,prefix);
+            memcpy(line+n+prefix,text,len+1);
+            bool ok=replace(e,start,end,line);
+            free(line);
+            return ok;
+        }
+    }
+    return replace(e,pos,end,text);
+}
+
 static bool shift_indent(Modal *m, Editor *e, size_t start, size_t end, bool outward) {
     Document *d=&e->doc;
-    const char *unit=d->bytes[0]=='\t' || strstr(d->bytes,"\n\t") ? "\t" : "    ";
     size_t at=start, last=start, old=d->length;
     for (;;) {
         last=at;
         if (outward) {
             size_t n=0;
             if (d->bytes[at]=='\t') n=1;
-            else while (n<4 && d->bytes[at+n]==' ') n++;
+            else while (n<INDENT_WIDTH && d->bytes[at+n]==' ') n++;
             if (n && !replace(e,at,at+n,"")) return false;
             end-=n;
         } else if (line_end(d,at)>at) {
-            if (!replace(e,at,at,unit)) return false;
-            end+=strlen(unit);
+            if (!replace(e,at,at,indent_unit)) return false;
+            end+=INDENT_WIDTH;
         }
         if (line_end(d,at)>=end) break;
         at=next_char(d,line_end(d,at));
@@ -607,22 +648,44 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         normalize(m,e);
         return true;
     }
-    if (cmd==BELOW || cmd==ABOVE) {
-        // The new line starts with this line's indent when auto_indent is set.
-        size_t start=line_start(d,pos), n=m->auto_indent ? indent_end(d,line_end(d,pos))-start : 0;
+    if (cmd==BELOW || cmd==ABOVE || (cmd==NEWLINE && !visual)) {
+        bool above=cmd==ABOVE;
+        size_t start=line_start(d,pos), end=line_end(d,pos);
+        size_t at=above ? start : cmd==BELOW ? end : pos;
+        size_t from=at, to=at, n=0;
+        if (m->auto_indent) {
+            if (above) {
+                size_t first=indent_end(d,end);
+                n=column(d,first);
+                while (first<end && closer(d->bytes[first++])) n+=INDENT_WIDTH;
+            } else {
+                n=after_indent(d,at);
+                if (cmd==NEWLINE) {
+                    if (pos==end && indent_end(d,pos)==pos) from=start;
+                    // A closer moved onto the new line belongs one level further out.
+                    size_t first=pos;
+                    while (first<end && (d->bytes[first]==' ' || d->bytes[first]=='\t')) first++;
+                    if (first<end && closer(d->bytes[first])) {
+                        to=first;
+                        while (first<end && closer(d->bytes[first++])) n=less_indent(n);
+                    }
+                }
+            }
+        }
         const char *nl=d->crlf ? "\r\n" : "\n";
         size_t sep=strlen(nl);
         char *text=malloc(n+sep+1);
         if (!text) return false;
-        size_t at=cmd==BELOW ? line_end(d,pos) : start;
-        if (cmd==BELOW) { memcpy(text,nl,sep); memcpy(text+sep,d->bytes+start,n); }
-        else { memcpy(text,d->bytes+start,n); memcpy(text+n,nl,sep); }
+        memset(text,' ',n+sep);
+        memcpy(text+(above ? n : 0),nl,sep);
         text[n+sep]=0;
-        bool ok=replace(e,at,at,text);
+        bool ok=replace(e,from,to,text);
         free(text);
         if (!ok) return false;
-        p->cursor=at+n+(cmd==BELOW ? sep : 0);
-        m->mode=INSERT;
+        if (cmd!=NEWLINE) {
+            p->cursor=at+n+(above ? 0 : sep);
+            m->mode=INSERT;
+        }
         return true;
     }
     if (cmd==PUT_AFTER || cmd==PUT_BEFORE) return put(m,e,cmd==PUT_AFTER,count);
@@ -645,29 +708,13 @@ bool execute(Modal *m, Editor *e, Command cmd) {
     if (cmd>=ERASE && cmd<=TAB_CHAR && visual) {
         const char *text="";
         if (cmd==NEWLINE) text=d->crlf ? "\r\n" : "\n";
-        if (cmd==TAB_CHAR) text="\t";
+        if (cmd==TAB_CHAR) text=indent_unit;
         if (!replace(e,lo,hi,text)) return false;
         m->mode=NORMAL;
         normalize(m,e);
         return true;
     }
-    if (cmd==TAB_CHAR) return insert(e,"\t");
-    if (cmd==NEWLINE) {
-        if (!m->auto_indent) return insert(e,d->crlf ? "\r\n" : "\n");
-        // Copy the indent before the cursor. A line left holding only indent is emptied.
-        size_t start=line_start(d,pos), n=indent_end(d,pos)-start;
-        size_t from=start+n==pos && pos==line_end(d,pos) ? start : pos;
-        const char *nl=d->crlf ? "\r\n" : "\n";
-        size_t sep=strlen(nl);
-        char *text=malloc(n+sep+1);
-        if (!text) return false;
-        memcpy(text,nl,sep);
-        memcpy(text+sep,d->bytes+start,n);
-        text[n+sep]=0;
-        bool ok=replace(e,from,pos,text);
-        free(text);
-        return ok;
-    }
+    if (cmd==TAB_CHAR) return insert(e,indent_unit);
     // Replacing text steps back over it instead of deleting more.
     if (cmd==ERASE && m->overwrite) { move(e,MOVE_LEFT,false); return true; }
     if (cmd==ERASE || cmd==REMOVE_NEXT) {

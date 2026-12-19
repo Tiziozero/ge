@@ -6,6 +6,7 @@
 #include <windows.h>
 #endif
 #include "search.h"
+#include "../engine/config.h"
 #include <limits.h>
 #include <string.h>
 
@@ -381,8 +382,41 @@ void search_reset(Search *s) {
     *s=(Search){0};
 }
 
+// List the bindings that would win in the pane where the palette opened.
+static void palette_results(Search *s) {
+    const Keymap *map=s->palette_map;
+    s->failed=false;
+    bool seen[COMMAND_COUNT]={false};
+    int count=0;
+    for (int i=0;i<map->count && count<RESULT_LIMIT;i++) {
+        const Binding *b=&map->entries[i];
+        Command cmd=b->command;
+        if ((b->scope!=S_GLOBAL && b->scope!=s->palette_scope) ||
+            (b->mode!=ANY && b->mode!=s->palette_mode) || cmd==NONE ||
+            cmd==COMMAND_PALETTE || seen[cmd] || SDL_strstr(b->key,"Mouse")) continue;
+        if (lookup(map,s->palette_scope,s->palette_mode,b->key)!=cmd ||
+            (cmd==RUN_LUA && lookup_ref!=b->ref)) continue;
+        const char *name=cmd==RUN_LUA ? "Lua action" : command_name(cmd);
+        char label[64];
+        SDL_strlcpy(label,name,sizeof label);
+        for (char *c=label;*c;c++) if (*c=='_') *c=' ';
+        label[0]=(char)SDL_toupper((unsigned char)label[0]);
+        if (!SDL_strcasestr(label,s->query) && !SDL_strcasestr(name,s->query) &&
+            !SDL_strcasestr(b->key,s->query)) continue;
+        Match *hit=&s->hits[count];
+        hit->path=SDL_strdup(label);
+        if (!hit->path) { s->failed=true; break; }
+        hit->binding=i;
+        SDL_strlcpy(hit->excerpt,b->key,sizeof hit->excerpt);
+        if (cmd!=RUN_LUA) seen[cmd]=true;
+        count++;
+    }
+    SDL_SetAtomicInt(&s->count,count);
+}
+
 void search_update(Search *s, Editor *e) {
     stop_scan(s);
+    if (s->mode==COMMAND_PALETTE) { palette_results(s); return; }
     if (s->mode==FIND_TEXT && s->terminal) {
         // Each change searches again from where the cursor started.
         s->terminal->cursor=s->term_origin;

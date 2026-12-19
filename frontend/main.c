@@ -1,4 +1,5 @@
 #include "view.h"
+#include "bookmarks.h"
 #include "../engine/config.h"
 #include <lauxlib.h>
 #include <SDL3/SDL_main.h>
@@ -7,15 +8,15 @@
 #ifdef _WIN32
 #include <direct.h>
 #else
-#include <sys/stat.h>
-#include <errno.h>
 #include <unistd.h>
 #endif
 
 enum { MAX_JUMPS=64, MACROS=26 };
-typedef struct { char *path; size_t pos; } Jump;
+// Lines and columns (in bytes, from 0) rather than offsets, so edits elsewhere in the file
+// move a jump by no more than the lines they add or remove.
+typedef struct { char *path; int line, col; } Jump;
 typedef struct { char *text; bool printable; } Step;
-typedef struct { Step *steps; int count; } Macro;
+typedef struct { Step *steps; int count, capacity; } Macro;
 
 typedef struct {
     Workspace ws;
@@ -32,19 +33,27 @@ typedef struct {
     char last_macro;
     int playing;
     Macro change, typing;    /* the last change, and the keys of the current command */
-    Panel *change_panel;
+    unsigned change_panel;   /* the id of the pane the current command started in */
     Edit *change_from;
     bool repeating, interface_key;
     Lsp *servers[MAX_SERVERS]; /* started when a file one of them handles is open */
     bool reported[MAX_SERVERS];  /* a failure has been shown once */
-    Panel *definition_from;    /* the pane that asked for a definition, until it is answered */
+    unsigned definition_from;  /* the id of the pane that asked for a definition, until it is answered */
     int definition_server;
-    Panel *hover_from;         /* the same for a hover card */
+    unsigned hover_from;       /* the same for a hover card */
     int hover_server;
     bool in_binding;           /* a key's Lua function is running */
     bool reload_later;         /* reload init.lua once that function returns */
+    CommandHistory lua_history;
+    Bookmarks marks;           /* this project's bookmarks, as last read */
+    bool redraw;               /* something changed since the last frame */
+    bool busy;                 /* background work needs polling, as background() last said */
+    Uint64 polled, settled;    /* when background work last ran, and when no events were last waiting */
 } App;
+static void call_lua(App *a, int nargs);
 static void finish_path(App *a);
+static void note_bookmarks(App *a, Panel *only);
+static void finish_bookmark_path(App *a);
 static void complete_path(View *v);
 static void refresh_explorers(App *a);
 
@@ -54,6 +63,12 @@ static Page *page(App *a) { return &a->ws.pages[a->ws.active]; }
 static Panel *panel(App *a) {
     Page *p=page(a);
     return &p->panels[p->layout.focus];
+}
+
+// Panels move in memory as tabs and panes close, so they are told apart by id instead.
+static unsigned new_panel_id(void) {
+    static unsigned last;
+    return ++last;
 }
 
 static void title(App *a) {
@@ -82,7 +97,7 @@ static bool poll_terminals(App *a) {
             if (term->pty) running=true;
         }
     }
-    if (changed) draw(&a->view);
+    if (changed) a->redraw=true;
     return running;
 }
 
@@ -103,27 +118,63 @@ static bool background(App *a) {
     if (search->thread && SDL_GetAtomicInt(&search->done)) {
         SDL_WaitThread(search->thread,NULL);
         search->thread=NULL;
-        draw(&a->view);
+        a->redraw=true;
     }
     if (shell->process) {
         size_t before=shell->received;
         shell_poll(shell);
         // The command may have changed files on screen.
         if (!shell->process && !a->view.file_action && !a->view.dialog.count) refresh_explorers(a);
-        if (shell->visible && (before!=shell->received || !shell->process)) draw(&a->view);
+        if (shell->visible && (before!=shell->received || !shell->process)) a->redraw=true;
     }
     running|=language_servers(a);
     return running || search->thread || shell->process;
 }
 
+// True while events wait to be handled. SDL's poll sentinel only marks where a round of polling
+// ends, so it does not count.
+static bool events_waiting(void) {
+    SDL_PumpEvents();
+    return SDL_HasEvents(SDL_EVENT_FIRST,SDL_EVENT_POLL_SENTINEL-1) ||
+           SDL_HasEvents(SDL_EVENT_POLL_SENTINEL+1,SDL_EVENT_LAST);
+}
+
+static void show(App *a) {
+    a->redraw=false;
+    draw(&a->view);
+}
+
 // Wait for input, waking up for background work and for the slideshow.
+// A frame is drawn only once the events waiting have all been handled, so a key that sends
+// both a key press and its text, or keys that queued up while a frame was drawn, cost one
+// frame rather than one each. Events that never let up still show every 50 ms.
 static bool next_event(App *a,SDL_Event *event) {
     for (;;) {
-        int wait=background(a) ? 16 : -1, slide=backdrop_wait(&a->view.backdrop);
+        Uint64 now=SDL_GetTicks();
+        bool waiting=events_waiting();
+        if (!waiting) a->settled=now;
+        // Terminals, searches and language servers are looked at between bursts of input,
+        // and every 16 ms during a long one.
+        if (!waiting || now-a->polled>=16) {
+            a->busy=background(a);
+            a->polled=now;
+        }
+        if (waiting) {
+            if (a->redraw && now-a->settled>=50) {
+                show(a);
+                a->settled=now;
+            }
+            if (SDL_PollEvent(event)) return true;
+        }
+        if (a->redraw) show(a);
+        int wait=a->busy ? 16 : -1, slide=backdrop_wait(&a->view.backdrop);
         if (slide>=0 && (wait<0 || slide<wait)) wait=slide;
-        if (wait<0) return SDL_WaitEvent(event);
-        if (SDL_WaitEventTimeout(event,wait)) return true;
-        if (backdrop_tick(&a->view.backdrop,a->view.renderer)) draw(&a->view);
+        // Whatever wakes us starts a new burst of events.
+        bool woken=wait<0 ? SDL_WaitEvent(event) : SDL_WaitEventTimeout(event,wait);
+        a->settled=SDL_GetTicks();
+        if (woken) return true;
+        if (wait<0) return false;
+        if (backdrop_tick(&a->view.backdrop,a->view.renderer)) a->redraw=true;
     }
 }
 
@@ -132,7 +183,13 @@ static int ask(App *a,const char *heading,const char *detail,const char *const *
     View *v=&a->view;
     Dialog *box=&v->dialog;
     *box=(Dialog){.heading=heading,.detail=detail,.count=count};
-    for (int i=0;i<count;i++) box->buttons[i]=buttons[i];
+    // Button order is Cancel, optional negative alternative, affirmative action.
+    const char *shortcuts=count==3 ? "CNY" : "CY";
+    char labels[3][32];
+    for (int i=0;i<count;i++) {
+        SDL_snprintf(labels[i],sizeof labels[i],"%c %s",shortcuts[i],buttons[i]);
+        box->buttons[i]=labels[i];
+    }
     a->pointer_button=0;
     v->moving=v->drop=v->dragging=0;
     // Letters need a fresh key press, so a held key cannot answer the dialog.
@@ -156,11 +213,16 @@ static int ask(App *a,const char *heading,const char *detail,const char *const *
                 box->selected=(box->selected+1)%count;
             break;
         }
-        case SDL_EVENT_TEXT_INPUT:
-            for (int i=0;armed && i<count;i++)
-                if (SDL_tolower((unsigned char)event.text.text[0])==
-                    SDL_tolower((unsigned char)buttons[i][0])) answer=i;
+        case SDL_EVENT_TEXT_INPUT: {
+            if (!armed || !event.text.text[0] || event.text.text[1]) break;
+            int letter=SDL_tolower((unsigned char)event.text.text[0]);
+            if (letter=='y') answer=count-1;
+            else if (letter=='n') answer=count==3 ? 1 : 0;
+            else if (letter=='c') answer=0;
+            else for (int i=0;i<count;i++)
+                if (letter==SDL_tolower((unsigned char)buttons[i][0])) answer=i;
             break;
+        }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             for (int i=0;event.button.button==SDL_BUTTON_LEFT && i<count;i++) {
                 Rect r=box->boxes[i];
@@ -181,24 +243,9 @@ static int ask(App *a,const char *heading,const char *detail,const char *const *
 static bool save(App *a,const char *path) {
     if (panel(a)->kind!=PANEL_EDITOR) return false;
     Document *doc=&panel(a)->editor.doc;
-    char *temp=NULL;
-    if (SDL_asprintf(&temp,"%s.ge-%llu.tmp",path,(unsigned long long)SDL_GetTicksNS())<0) {
-        error(a,"Out of memory. File was not saved.");
-        return false;
-    }
-    bool written=SDL_SaveFile(temp,doc->bytes,doc->length);
-#ifndef _WIN32
-    struct stat info;
-    if (written && stat(path,&info)==0 && chmod(temp,info.st_mode & 0777)!=0) {
-        SDL_SetError("%s",strerror(errno));
-        written=false;
-    }
-#endif
-    bool ok=written && SDL_RenamePath(temp,path);
-    if (!ok) {
-        error(a,SDL_GetError());
-        SDL_RemovePath(temp);
-    } else {
+    bool ok=write_file(path,doc->bytes,doc->length);
+    if (!ok) error(a,SDL_GetError());
+    else {
         if (path!=panel(a)->path) {
             SDL_free(panel(a)->path);
             panel(a)->path=SDL_strdup(path);
@@ -209,7 +256,6 @@ static bool save(App *a,const char *path) {
         panel(a)->editor.joining=false;
         saved_file(a,panel(a));
     }
-    SDL_free(temp);
     return ok;
 }
 
@@ -221,11 +267,12 @@ static bool discard(App *a) {
     char detail[1024];
     SDL_snprintf(detail,sizeof detail,"%s (tab %d, pane %d)",
         p->path ? p->path : "Untitled",a->ws.active+1,page(a)->layout.focus+1);
-    int answer=ask(a,"Unsaved changes",detail,buttons,p->path ? 3 : 2);
+    int answer=ask(a,p->path ? "Save changes?" : "Discard unsaved changes?",detail,buttons,p->path ? 3 : 2);
     return answer==2 ? save(a,p->path) : answer==1;
 }
 
 static void destroy_panel(Panel *p) {
+    forget_highlight(p);
     if (p->kind==PANEL_EXPLORER) clear_explorer(&p->explorer);
     if (p->kind==PANEL_TERMINAL) terminal_close(p->terminal);
     if (p->kind==PANEL_IMAGE) SDL_DestroyTexture(p->image.texture);
@@ -253,6 +300,9 @@ static void changed_focus(App *a, Panel *old) {
     a->view.modal=(Modal){0};
     a->view.sequence[0]=0;
     a->view.dragging=0;
+    // Offered words belong to the pane being typed in, and command output to where it ran.
+    completion_close(&a->view.completion);
+    if (!a->view.shell.editing) a->view.shell.visible=false;
     title(a);
 }
 
@@ -265,6 +315,7 @@ static void switch_tab(App *a, int target) {
 
 static bool init_page(Page *p) {
     p->layout.count=1;
+    p->panels[0].id=new_panel_id();
     return init_editor(&p->panels[0].editor,"",0);
 }
 
@@ -296,6 +347,7 @@ static bool confirm_page(App *a) {
 static void close_tab(App *a) {
     Workspace *ws=&a->ws;
     if (!confirm_page(a)) return;
+    for (int i=0;i<page(a)->layout.count;i++) note_bookmarks(a,&page(a)->panels[i]);
     int index=ws->active;
     if (ws->count==1) {
         Page blank={0};
@@ -331,6 +383,7 @@ static void close_focused(App *a) {
     Tab *t=&p->layout;
     if (t->count==1) { close_tab(a); return; }
     if (!discard(a)) return;
+    note_bookmarks(a,panel(a));
     int removed=t->focus;
     Panel old=p->panels[removed];
     close_pane(t);
@@ -374,7 +427,7 @@ static bool open_target(App *a, const char *path, OpenTarget target) {
         error(a,"All nine tabs are open.");
         return false;
     }
-    Panel next={0};
+    Panel next={.id=new_panel_id()};
     next.path=SDL_strdup(path);
     if (!next.path || !read_panel(a,&next,path)) {
         error(a,SDL_GetError());
@@ -392,6 +445,7 @@ static bool open_target(App *a, const char *path, OpenTarget target) {
         page(a)->layout.count=1;
     }
     Panel *current=panel(a);
+    note_bookmarks(a,current);
     source->editor.joining=false;
     next.editor.reg=source->editor.reg;
     next.editor.linewise=source->editor.linewise;
@@ -410,8 +464,18 @@ static bool load(App *a,const char *path) {
 }
 
 
-static void type_text(App *a, const char *text) {
-    if (!insert(&panel(a)->editor,text)) error(a,"Out of memory. Change was not applied.");
+static const char *apply_live_setting(void *user,const char *name) {
+    App *a=user;
+    Keymap *map=&a->map;
+    if (!strcmp(name,"background")) {
+        if (!backdrop_set(&a->view.backdrop,a->view.renderer,&map->wallpaper)) return SDL_GetError();
+    } else if (!strcmp(name,"font") || !strcmp(name,"font_size")) {
+        if (!set_font(&a->view,map->font,map->font_size)) return SDL_GetError();
+    } else if (!strcmp(name,"borderless")) {
+        if (!SDL_SetWindowBordered(a->window,!map->borderless)) return SDL_GetError();
+    } else if (!strcmp(name,"tab_width")) set_tab_width(map->tab_width);
+    else if (!strcmp(name,"theme") || !strcmp(name,"syntax")) a->view.theme=map->theme;
+    return NULL;
 }
 
 static bool reload_map(App *a) {
@@ -447,10 +511,18 @@ static bool reload_map(App *a) {
         next.font[0]=0;
         next.font_size=16;
     }
-    if (!backdrop_set(&a->view.backdrop,a->view.renderer,&next.wallpaper)) error(a,SDL_GetError());
-    // The old init.lua's functions go with it.
+    if (!backdrop_set(&a->view.backdrop,a->view.renderer,&next.wallpaper)) {
+        error(a,SDL_GetError());
+        next.wallpaper=a->view.backdrop.settings;
+    }
+    // The old init.lua's functions go with it, and so does any popup they made.
+    if (a->view.popup.kind==POPUP_LUA) popup_close(&a->view.popup);
+    if (a->view.search.mode==COMMAND_PALETTE) search_reset(&a->view.search);
     free_config(&a->map);
     a->map=next;
+    a->view.config_serial++;
+    activate_settings(&a->map,apply_live_setting,a);
+    set_tab_width(next.tab_width);
     a->view.theme=next.theme;
     SDL_SetWindowBordered(a->window,!next.borderless);
     a->view.sequence[0]=0;
@@ -462,24 +534,27 @@ static bool push_jump(App *a,size_t pos) {
     Panel *p=panel(a);
     if (p->kind!=PANEL_EDITOR) return false;
     while (a->jump_count>a->jump_at) SDL_free(a->jumps[--a->jump_count].path);
+    const Document *d=&p->editor.doc;
+    int line=line_of(d,pos), col=(int)(pos-line_start(d,pos));
     Jump *last=a->jump_count ? &a->jumps[a->jump_count-1] : NULL;
-    if (last && last->pos==pos && (last->path && p->path ? !strcmp(last->path,p->path) : last->path==p->path))
+    if (last && last->line==line && last->col==col &&
+        (last->path && p->path ? !strcmp(last->path,p->path) : last->path==p->path))
         return true;
     if (a->jump_count==MAX_JUMPS) {
         SDL_free(a->jumps[0].path);
         memmove(a->jumps,a->jumps+1,(MAX_JUMPS-1)*sizeof *a->jumps);
         a->jump_count--;
     }
-    a->jumps[a->jump_count++]=(Jump){p->path ? SDL_strdup(p->path) : NULL,pos};
+    a->jumps[a->jump_count++]=(Jump){p->path ? SDL_strdup(p->path) : NULL,line,col};
     a->jump_at=a->jump_count;
     return true;
 }
 
-// Show a file: where it is already open, or in this pane.
-static bool show_file(App *a,const char *path) {
+// Bring forward a pane that already shows a file, if there is one.
+static bool focus_file(App *a,const char *path) {
     Panel *old=panel(a);
-    if (old->kind==PANEL_EDITOR && (path ? same_path(path,old->path) : !old->path)) return true;
-    for (int i=0;path && i<a->ws.count;i++) {
+    if (old->kind==PANEL_EDITOR && same_path(path,old->path)) return true;
+    for (int i=0;i<a->ws.count;i++) {
         Page *pg=&a->ws.pages[(a->ws.active+i)%a->ws.count];
         for (int j=0;j<pg->layout.count;j++) {
             if (pg->panels[j].kind!=PANEL_EDITOR || !same_path(path,pg->panels[j].path)) continue;
@@ -489,7 +564,14 @@ static bool show_file(App *a,const char *path) {
             return true;
         }
     }
-    return path && discard(a) && load(a,path);
+    return false;
+}
+
+// Show a file: where it is already open, or in this pane.
+static bool show_file(App *a,const char *path) {
+    Panel *old=panel(a);
+    if (!path) return old->kind==PANEL_EDITOR && !old->path;
+    return focus_file(a,path) || (discard(a) && load(a,path));
 }
 
 static void go_jump(App *a,bool back) {
@@ -507,7 +589,7 @@ static void go_jump(App *a,bool back) {
     a->jump_at=to;
     if (!show_file(a,a->jumps[to].path)) return;
     Editor *e=&panel(a)->editor;
-    size_t pos=SDL_min(a->jumps[to].pos,e->doc.length);
+    size_t pos=offset_at(&e->doc,a->jumps[to].line,a->jumps[to].col);
     while (pos && (e->doc.bytes[pos]&0xc0)==0x80) pos--;
     e->caret.cursor=pos;
     a->view.modal=(Modal){0};
@@ -517,6 +599,15 @@ static void go_jump(App *a,bool back) {
 static void accept_search(App *a,OpenTarget target) {
     Search *s=&a->view.search;
     Editor *e=&panel(a)->editor;
+    if (s->mode==COMMAND_PALETTE) {
+        if (s->selected>=SDL_GetAtomicInt(&s->count)) return;
+        Binding binding=a->map.entries[s->hits[s->selected].binding];
+        search_reset(s);
+        if (binding.command==RUN_LUA) run_binding(a,binding.ref);
+        else act(a,binding.command,binding.key,false);
+        a->interface_key=true;
+        return;
+    }
     if (s->mode==FIND_TEXT && s->terminal) {
         if (!s->found) return;
         // Keep the search for n and N.
@@ -571,18 +662,61 @@ static Command sequence_key(App *a, Scope scope, Mode mode, const char *name, Co
 }
 
 // A second explorer starts in the same folder, ready for moving files between panes.
-static bool start_panel(Panel *p,Command cmd,const Panel *from) {
+static bool start_panel(Panel *p,Command cmd,const char *dir) {
+    p->id=new_panel_id();
     if (cmd==EXPLORER) {
-        if (!browse(&p->explorer,from->kind==PANEL_EXPLORER ? from->explorer.dir : NULL)) return false;
+        if (!browse(&p->explorer,dir)) return false;
         p->kind=PANEL_EXPLORER;
     } else if (cmd==TERMINAL) {
-        p->terminal=terminal_open(80,24);
+        p->terminal=terminal_open(80,24,dir);
         if (!p->terminal) return false;
         p->kind=PANEL_TERMINAL;
     } else if (!init_editor(&p->editor,"",0)) return false;
     return true;
 }
 
+
+// A fresh tab is published only after its explorer or shell opened successfully.
+static void new_tool_tab(App *a,Command kind,const char *dir) {
+    Workspace *ws=&a->ws;
+    if (ws->count==MAX_TABS) { error(a,"All nine tabs are open."); return; }
+    Page *next=&ws->pages[ws->count];
+    if (!start_panel(&next->panels[0],kind,dir)) { error(a,SDL_GetError()); return; }
+    next->layout.count=1;
+    ws->count++;
+    switch_tab(a,ws->count-1);
+}
+
+static void reveal_in_explorer(App *a) {
+    Panel *file=panel(a);
+    const char *name=file->path ? base_name(file->path) : NULL;
+    char *dir=name && name!=file->path ? SDL_strndup(file->path,(size_t)(name-file->path))
+                                      : SDL_GetCurrentDirectory();
+    if (!dir) { error(a,SDL_GetError()); return; }
+    for (int i=0;i<a->ws.count;i++) {
+        int tab=(a->ws.active+i)%a->ws.count;
+        Page *pg=&a->ws.pages[tab];
+        for (int j=0;j<pg->layout.count;j++) {
+            Panel *p=&pg->panels[j];
+            if (p->kind!=PANEL_EXPLORER || !same_path(dir,p->explorer.dir)) continue;
+            a->ws.active=tab;
+            pg->layout.focus=j;
+            changed_focus(a,file);
+            goto found;
+        }
+    }
+    new_tool_tab(a,EXPLORER,dir);
+found:
+    SDL_free(dir);
+    if (name && panel(a)->kind==PANEL_EXPLORER) {
+        Explorer *x=&panel(a)->explorer;
+        if (!browse(x,x->dir)) { error(a,SDL_GetError()); return; }
+        if (*name=='.') x->hide_dots=false;
+        if (*x->filter && !SDL_strcasestr(name,x->filter)) x->filter[0]=0;
+        filter_entries(x,x->filter);
+        select_name(x,name);
+    }
+}
 
 // Copy or cut the selection, or the whole line when nothing is selected.
 static void copy_editor(App *a,bool cut) {
@@ -818,7 +952,7 @@ static bool transfer_files(App *a,const FileList *files,const char *dir) {
         if (clashes==1) SDL_snprintf(detail,sizeof detail,"%s is already in this folder.",example);
         else SDL_snprintf(detail,sizeof detail,"%s and %d more are already in this folder.",example,clashes-1);
         // Replacing a whole folder would lose files that exist only in the old one.
-        answer=ask(a,"Name already in use",detail,buttons,folders ? 2 : 3);
+        answer=ask(a,folders ? "Keep both?" : "Replace existing files?",detail,buttons,folders ? 2 : 3);
         if (!answer) return false;
     }
     return run_files(a,files,dir,files->cut ? JOB_MOVE : JOB_COPY,answer==2);
@@ -974,17 +1108,55 @@ static void select_stem(View *v,bool folder) {
 
 static void explorer_command(App *a,Command cmd,unsigned count);
 
+// Run inside call_lua so runtime errors (including tostring) and deferred reloads
+// follow the same path as Lua keybindings. The compiled chunk is argument one.
+static int run_snippet(lua_State *L) {
+    App *a=lua_touserdata(L,lua_upvalueindex(1));
+    lua_call(L,0,LUA_MULTRET);
+    int results=lua_gettop(L);
+    if (results) {
+        luaL_Buffer line;
+        luaL_buffinit(L,&line);
+        for (int i=1;i<=results;i++) {
+            if (i>1) luaL_addstring(&line,"  ");
+            luaL_tolstring(L,i,NULL);
+            luaL_addvalue(&line);
+        }
+        luaL_pushresult(&line);
+        SDL_strlcpy(a->view.hint,lua_tostring(L,-1),sizeof a->view.hint);
+    }
+    return 0;
+}
+
+static void execute_snippet(App *a) {
+    View *v=&a->view;
+    lua_State *L=a->map.lua;
+    lua_pushlightuserdata(L,a);
+    lua_pushcclosure(L,run_snippet,1);
+    history_remember(&a->lua_history,v->entry_name);
+    a->lua_history.at=a->lua_history.count;
+    if (luaL_loadbufferx(L,v->entry_name,strlen(v->entry_name),"=Lua prompt","t")!=LUA_OK) {
+        error(a,lua_tostring(L,-1));
+        lua_pop(L,2);
+        return;
+    }
+    v->file_action=ENTRY_FILE_IDLE;
+    call_lua(a,1);
+}
+
 static void filename_key(App *a,const char *text,Command cmd) {
     View *v=&a->view;
     Explorer *x=&panel(a)->explorer;
     bool filtering=v->file_action==ENTRY_FILTER;
-    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE;
+    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE ||
+                  v->file_action==ENTRY_BOOKMARK_ADD || v->file_action==ENTRY_BOOKMARK_EDIT;
     switch (text ? NONE : cmd) {
     case ESCAPE:
         if (filtering) filter_entries(x,x->filter);
         v->file_action=ENTRY_FILE_IDLE;
         return;
     case ACCEPT:
+        if (v->file_action==ENTRY_LUA) { execute_snippet(a); return; }
         if (filtering) {
             SDL_strlcpy(x->filter,v->entry_name,sizeof x->filter);
             v->file_action=ENTRY_FILE_IDLE;
@@ -996,7 +1168,10 @@ static void filename_key(App *a,const char *text,Command cmd) {
         return;
     // While filtering, the same keys as the search box pick and open entries.
     case MOVE_UP: case MOVE_DOWN:
-        if (filtering) explorer_command(a,cmd,1);
+        if (v->file_action==ENTRY_LUA) {
+            const char *entry=history_recall(&a->lua_history,v->entry_name,cmd==MOVE_UP);
+            if (entry) open_prompt(v,ENTRY_LUA,entry);
+        } else if (filtering) explorer_command(a,cmd,1);
         return;
     case ACCEPT_RIGHT: case ACCEPT_TAB:
         if (!filtering) return;
@@ -1119,6 +1294,10 @@ static void finish_path(App *a) {
     View *v=&a->view;
     if (!*v->entry_name) return;
     if (v->file_action==ENTRY_MOVE) { finish_move(a); return; }
+    if (v->file_action==ENTRY_BOOKMARK_ADD || v->file_action==ENTRY_BOOKMARK_EDIT) {
+        finish_bookmark_path(a);
+        return;
+    }
     char *path=resolve_path(v->entry_name);
     if (!path) { error(a,"Out of memory."); return; }
     bool done=false;
@@ -1139,8 +1318,10 @@ static void finish_path(App *a) {
 }
 
 static Scope input_scope(const View *v,PanelKind kind) {
+    if (v->file_action==ENTRY_LUA) return S_COMMAND;
     if (v->file_action==ENTRY_FILTER) return S_FILTER;
     if (v->file_action) return S_FILENAME;
+    if (v->popup.kind) return S_POPUP;
     if (v->search.mode) return S_SEARCH;
     if (v->shell.editing) return S_COMMAND;
     switch (kind) {
@@ -1154,6 +1335,8 @@ static Scope input_scope(const View *v,PanelKind kind) {
 // Text boxes are always typed into; panes are in whatever mode they are in.
 static Mode input_mode(const View *v,Scope scope,const Panel *p) {
     if (scope==S_SEARCH || scope==S_COMMAND || scope==S_FILENAME || scope==S_FILTER) return INSERT;
+    // Lists are moved through as in Normal mode.
+    if (scope==S_POPUP) return NORMAL;
     Mode mode=pane_mode(v,p);
     return mode==LINES ? VISUAL : mode;
 }
@@ -1178,13 +1361,256 @@ static void explorer_command(App *a,Command cmd,unsigned count) {
     char *path=explorer_action(x,cmd,count,rows);
     // Half pages centre the selection, as they do in files.
     if ((cmd==HALF_DOWN || cmd==HALF_UP) && a->map.center_half_page) x->top=x->selected-rows/2;
-    if (path) { open_target(a,path,target); SDL_free(path); }
+    if (path) {
+        if (target!=OPEN_HERE || !focus_file(a,path)) open_target(a,path,target);
+        SDL_free(path);
+    }
 }
+// Popups ----------------------------------------------------------------------------------------
+// One list at a time floats over the panes: bookmarks, or any list init.lua makes with ge.popup.
+// While one is open it takes the keys of the "popup" scope in init.lua.
+
+static void close_popup(App *a, bool cancelled);
+static bool lua_popup_key(App *a, const char *token);
+static void lua_choose(App *a, int index, OpenTarget target);
+
+// Bookmarks ---------------------------------------------------------------------------------------
+
+// Fill the bookmarks popup from the list: each file's name, then its folder.
+static void bookmark_rows(App *a) {
+    Popup *p=&a->view.popup;
+    if (p->kind!=POPUP_BOOKMARKS) return;
+    int keep=p->selected;
+    popup_clear_rows(p);
+    for (int i=0;i<a->marks.count;i++) {
+        const char *path=a->marks.items[i].path, *name=base_name(path);
+        char *folder=SDL_strndup(path,(size_t)(name-path));
+        bool added=folder && popup_add(p,name,folder);
+        SDL_free(folder);
+        if (!added) { error(a,"Out of memory."); break; }
+    }
+    popup_select(p,keep);
+}
+
+// Write the list, and show the change if the popup is open.
+static void store_bookmarks(App *a) {
+    if (!bookmarks_save(&a->marks)) error(a,SDL_GetError());
+    bookmark_rows(a);
+}
+
+// Remember the line a bookmarked file was left on, so opening it again returns there.
+// only: one pane about to close or be replaced; NULL for every open pane.
+static void note_bookmarks(App *a, Panel *only) {
+    if (only && (only->kind!=PANEL_EDITOR || !only->path)) return;
+    // The popup's rows stand for the list as it is in memory, so leave it alone while open.
+    if (a->view.popup.kind==POPUP_BOOKMARKS) return;
+    if (!bookmarks_load(&a->marks) || !a->marks.count) return;
+    bool changed=false;
+    for (int t=0;t<a->ws.count;t++)
+        for (int i=0;i<a->ws.pages[t].layout.count;i++) {
+            Panel *p=&a->ws.pages[t].panels[i];
+            if ((only && p!=only) || p->kind!=PANEL_EDITOR || !p->path) continue;
+            int found=bookmark_find(&a->marks,p->path);
+            int line=line_of(&p->editor.doc,p->editor.caret.cursor)+1;
+            if (found<0 || a->marks.items[found].line==line) continue;
+            a->marks.items[found].line=line;
+            changed=true;
+        }
+    if (changed && !bookmarks_save(&a->marks)) error(a,SDL_GetError());
+}
+
+// What the focused pane stands for: its file, or the explorer's selected entry.
+// NULL when there is nothing; free with SDL_free.
+static char *pane_target(App *a, int *line) {
+    Panel *p=panel(a);
+    *line=0;
+    if (p->kind==PANEL_EXPLORER) {
+        const Explorer *x=&p->explorer;
+        char *path=NULL;
+        if (x->count && SDL_asprintf(&path,"%s%s",x->dir,visible_entry(x,x->selected).name)<0) path=NULL;
+        return path;
+    }
+    if ((p->kind!=PANEL_EDITOR && p->kind!=PANEL_IMAGE) || !p->path) return NULL;
+    if (p->kind==PANEL_EDITOR) *line=line_of(&p->editor.doc,p->editor.caret.cursor)+1;
+    return SDL_strdup(p->path);
+}
+
+// Space a: add the file in front to the end of the list.
+static void add_bookmark(App *a) {
+    int line;
+    char *path=pane_target(a,&line);
+    if (!path) {
+        bool untitled=panel(a)->kind==PANEL_EDITOR;
+        SDL_strlcpy(a->view.hint,untitled ? "Save the file first, then bookmark it" : "Nothing to bookmark here",
+                    sizeof a->view.hint);
+        return;
+    }
+    // While the popup is open, its rows are the list; otherwise read it fresh.
+    bool listing=a->view.popup.kind==POPUP_BOOKMARKS;
+    if (!listing && !bookmarks_load(&a->marks)) { error(a,SDL_GetError()); SDL_free(path); return; }
+    int found=bookmark_find(&a->marks,path);
+    if (found>=0) SDL_snprintf(a->view.hint,sizeof a->view.hint,"Already bookmark %d",found+1);
+    else if (!bookmark_add(&a->marks,path,line)) error(a,"Out of memory.");
+    else {
+        found=a->marks.count-1;
+        SDL_snprintf(a->view.hint,sizeof a->view.hint,"Bookmarked as %d",found+1);
+        store_bookmarks(a);
+    }
+    if (listing && found>=0) popup_select(&a->view.popup,found);
+    SDL_free(path);
+}
+
+// Open bookmark index from the list in memory. A file already open is brought forward as it is;
+// otherwise it opens on the line it was left on.
+static void open_bookmark(App *a, int index, OpenTarget target) {
+    Bookmarks *b=&a->marks;
+    if (index<0 || index>=b->count) {
+        SDL_snprintf(a->view.hint,sizeof a->view.hint,"No bookmark %d",index+1);
+        return;
+    }
+    int line=b->items[index].line;
+    char *path=bookmark_path(b,index);
+    if (!path) { error(a,"Out of memory."); return; }
+    Panel *from=panel(a);
+    if (from->kind==PANEL_EDITOR) push_jump(a,from->editor.caret.cursor);
+    bool shown=target==OPEN_HERE && focus_file(a,path);
+    if (!shown && (target!=OPEN_HERE || discard(a)) && open_target(a,path,target) && line>0 &&
+        panel(a)->kind==PANEL_EDITOR) {
+        Editor *e=&panel(a)->editor;
+        Tab *t=&page(a)->layout;
+        e->caret.cursor=offset_at(&e->doc,line-1,0);
+        center_cursor(&e->doc,&e->caret,visible_rows(&a->view,t->boxes[t->focus]));
+        normalize(&a->view.modal,e);
+    }
+    SDL_free(path);
+}
+
+// Alt+Shift+1 to 9: read the list fresh, then open one.
+static void jump_bookmark(App *a, int index) {
+    if (!bookmarks_load(&a->marks)) { error(a,SDL_GetError()); return; }
+    open_bookmark(a,index,OPEN_HERE);
+}
+
+// Space e: list the bookmarks, starting on the file in front if it is one.
+static void show_bookmarks(App *a) {
+    close_popup(a,false);
+    if (!bookmarks_load(&a->marks)) { error(a,SDL_GetError()); return; }
+    Popup *p=&a->view.popup;
+    popup_open(p,POPUP_BOOKMARKS,"Bookmarks","No bookmarks yet",true);
+    bookmark_rows(a);
+    int line;
+    char *here=pane_target(a,&line);
+    int found=bookmark_find(&a->marks,here);
+    if (found>=0) popup_select(p,found);
+    SDL_free(here);
+}
+
+// Keys only the bookmarks popup has: add, change, remove and reorder.
+static void bookmarks_command(App *a, Command cmd) {
+    View *v=&a->view;
+    Bookmarks *b=&a->marks;
+    int at=v->popup.selected;
+    switch (cmd) {
+    case CREATE_ENTRY: {
+        // Start from the file in front, with its name selected, so typing replaces just that.
+        int line;
+        char *path=pane_target(a,&line);
+        char *name=path ? bookmark_name(b,path) : NULL;
+        open_prompt(v,ENTRY_BOOKMARK_ADD,name ? name : "");
+        select_stem(v,false);
+        SDL_free(name);
+        SDL_free(path);
+        return;
+    }
+    case RENAME_ENTRY:
+        if (!b->count) return;
+        open_prompt(v,ENTRY_BOOKMARK_EDIT,b->items[at].path);
+        select_stem(v,false);
+        return;
+    case DELETE_ENTRY:
+        if (!b->count) return;
+        SDL_snprintf(v->hint,sizeof v->hint,"Removed %s",base_name(b->items[at].path));
+        bookmark_remove(b,at);
+        store_bookmarks(a);
+        return;
+    case LINES_UP: case LINES_DOWN: {
+        int to=at+(cmd==LINES_DOWN ? 1 : -1);
+        if (to<0 || to>=b->count) return;
+        bookmark_swap(b,at,to);
+        popup_select(&v->popup,to);
+        store_bookmarks(a);
+        return;
+    }
+    default: return;
+    }
+}
+
+// Return in the path box opened by a (add) or r (change).
+static void finish_bookmark_path(App *a) {
+    View *v=&a->view;
+    Bookmarks *b=&a->marks;
+    char *path=resolve_path(v->entry_name);
+    if (!path) { error(a,"Out of memory."); return; }
+    if (v->file_action==ENTRY_BOOKMARK_ADD) {
+        int found=bookmark_find(b,path);
+        if (found>=0) SDL_snprintf(v->hint,sizeof v->hint,"Already bookmark %d",found+1);
+        else if (!bookmark_add(b,path,0)) error(a,"Out of memory.");
+        else found=b->count-1;
+        if (found>=0) popup_select(&v->popup,found);
+    } else if (!bookmark_rename(b,v->popup.selected,path)) error(a,"Out of memory.");
+    SDL_free(path);
+    v->file_action=ENTRY_FILE_IDLE;
+    store_bookmarks(a);
+}
+
+// Any popup ---------------------------------------------------------------------------------------
+
+// Return (or 1 to 9 in a numbered list) picks a row; the popup closes first.
+static void choose_popup(App *a, int index, OpenTarget target) {
+    Popup *p=&a->view.popup;
+    if (!p->count) { close_popup(a,true); return; }
+    index=SDL_clamp(index,0,p->count-1);
+    if (p->kind==POPUP_LUA) { lua_choose(a,index,target); return; }
+    close_popup(a,false);
+    open_bookmark(a,index,target);
+}
+
+static void popup_command(App *a, Command cmd, const char *name, bool printable) {
+    Popup *p=&a->view.popup;
+    // Keys here move through the list; none of them is part of an edit for "." to repeat.
+    a->interface_key=true;
+    if (printable && cmd==NONE && p->numbered && name[0]>='1' && name[0]<='9' && !name[1]) {
+        int index=name[0]-'1';
+        if (index<p->count) choose_popup(a,index,OPEN_HERE);
+        return;
+    }
+    if (popup_move(p,cmd,popup_rows(&a->view))) return;
+    switch (cmd) {
+    case ESCAPE: close_popup(a,true); return;
+    case ACCEPT: choose_popup(a,p->selected,OPEN_HERE); return;
+    case ACCEPT_RIGHT: choose_popup(a,p->selected,OPEN_RIGHT); return;
+    case ACCEPT_TAB: choose_popup(a,p->selected,OPEN_TAB); return;
+    // The key that opened the bookmarks closes them again.
+    case BOOKMARKS:
+        if (p->kind==POPUP_BOOKMARKS) close_popup(a,true);
+        else show_bookmarks(a);
+        return;
+    case BOOKMARK_ADD: add_bookmark(a); return;
+    default: break;
+    }
+    if (cmd>=BOOKMARK_1 && cmd<=BOOKMARK_9) {
+        close_popup(a,true);
+        jump_bookmark(a,cmd-BOOKMARK_1);
+        return;
+    }
+    if (p->kind==POPUP_BOOKMARKS) bookmarks_command(a,cmd);
+}
+
 static void play_macro(App *a,char letter,unsigned times);
 static void stop_recording(App *a);
 static void repeat_change(App *a,unsigned times);
 
-static void dispatch(App *a, const char *name, bool printable) {
+static void dispatch_key(App *a, const char *name, bool printable) {
     Panel *old=panel(a);
     Editor *e=&old->editor;
     Modal *m=&a->view.modal;
@@ -1192,6 +1618,8 @@ static void dispatch(App *a, const char *name, bool printable) {
     Mode mode=input_mode(&a->view,scope,old);
     const char *token=printable && !strcmp(name," ") ? "Space" :
                       printable && !strcmp(name,",") ? "Comma" : name;
+    // A Lua popup's own keys come before any binding.
+    if (scope==S_POPUP && !*a->view.sequence && lua_popup_key(a,token)) return;
     Command cmd=lookup(&a->map,scope,mode,token);
     // A pending character motion consumes the next literal character.
     if ((scope==S_FILE || scope==S_EXPLORER) && m->seeking && printable) {
@@ -1217,6 +1645,60 @@ static void dispatch(App *a, const char *name, bool printable) {
     act(a,cmd,name,printable);
 }
 
+// Ctrl+x: offer the words in open files that start with what is typed before the cursor.
+static void open_completion(App *a) {
+    Panel *p=panel(a);
+    const Document *d=&p->editor.doc;
+    size_t cursor=p->editor.caret.cursor, start=completion_start(d,cursor);
+    const Document *others[MAX_TABS*MAX_PANES];
+    int count=0;
+    for (int i=0;i<a->ws.count;i++)
+        for (int j=0;j<a->ws.pages[i].layout.count;j++) {
+            Panel *q=&a->ws.pages[i].panels[j];
+            if (q->kind==PANEL_EDITOR && q!=p) others[count++]=&q->editor.doc;
+        }
+    if (!completion_open(&a->view.completion,p->id,d,start,cursor,others,count))
+        SDL_strlcpy(a->view.hint,"No words to complete",sizeof a->view.hint);
+}
+
+static bool word_text(const char *text) {
+    for (const unsigned char *c=(const unsigned char *)text; *c; c++)
+        if (!SDL_isalnum(*c) && *c!='_' && *c<128) return false;
+    return *text!=0;
+}
+
+// While the word list is open, the keys of the "complete" scope in init.lua come first.
+// Typing more of the word narrows the list; any other key closes it and does what it always does.
+static void dispatch(App *a, const char *name, bool printable) {
+    Completion *c=&a->view.completion;
+    Panel *p=panel(a);
+    if (c->panel && (p->kind!=PANEL_EDITOR || p->id!=c->panel || input_scope(&a->view,p->kind)!=S_FILE ||
+                     a->view.modal.mode!=INSERT))
+        completion_close(c);
+    if (!c->panel) { dispatch_key(a,name,printable); return; }
+    const char *token=printable && !strcmp(name," ") ? "Space" : printable && !strcmp(name,",") ? "Comma" : name;
+    Editor *e=&p->editor;
+    switch (lookup(&a->map,S_COMPLETE,INSERT,token)) {
+    case COMPLETE: case MOVE_DOWN: c->selected=(c->selected+1)%c->count; return;
+    case MOVE_UP: c->selected=(c->selected+c->count-1)%c->count; return;
+    case ACCEPT:
+        if (!replace(e,c->start,e->caret.cursor,c->words[c->selected])) error(a,"Out of memory.");
+        completion_close(c);
+        return;
+    default: break;
+    }
+    if (!printable || !word_text(name)) {
+        completion_close(c);
+        dispatch_key(a,name,printable);
+        return;
+    }
+    dispatch_key(a,name,printable);
+    p=panel(a);
+    if (!c->panel) return;
+    if (p->id!=c->panel || a->view.modal.mode!=INSERT) completion_close(c);
+    else completion_narrow(c,&p->editor.doc,p->editor.caret.cursor);
+}
+
 // Carry out a command, as a key bound to it would. Lua's ge.run comes here too.
 static void act(App *a, Command cmd, const char *name, bool printable) {
     Panel *old=panel(a);
@@ -1229,6 +1711,19 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     const char *token=printable && !strcmp(name," ") ? "Space" :
                       printable && !strcmp(name,",") ? "Comma" : name;
     const char *text=printable && cmd==NONE ? name : NULL;
+    if (cmd==COMMAND_PALETTE) {
+        a->interface_key=true;
+        if (s->mode==COMMAND_PALETTE) search_reset(s);
+        else if (scope==S_FILE || scope==S_TERMINAL || scope==S_IMAGE || scope==S_EXPLORER) {
+            s->mode=COMMAND_PALETTE;
+            s->origin=e->caret;
+            s->palette_map=&a->map;
+            s->palette_scope=scope;
+            s->palette_mode=input_mode(&a->view,scope,old);
+            search_update(s,e);
+        }
+        return;
+    }
     if (cmd>=ZOOM_IN && cmd<=ZOOM_RESET) { zoom(a,cmd); return; }
     if (cmd==RELOAD) {
         // A Lua function cannot reload the state it is running in, so that waits for it to return.
@@ -1242,8 +1737,10 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         return;
     }
     OpenTarget destination=cmd==ACCEPT_RIGHT ? OPEN_RIGHT : cmd==ACCEPT_TAB ? OPEN_TAB : OPEN_HERE;
-    if (scope==S_FILENAME || scope==S_FILTER) { filename_key(a,text,cmd); return; }
+    if (a->view.file_action) { filename_key(a,text,cmd); return; }
+    if (scope==S_POPUP) { popup_command(a,cmd,name,printable); return; }
     if (scope==S_SEARCH) {
+        if (s->mode==COMMAND_PALETTE) a->interface_key=true;
         if (cmd==ESCAPE) {
             e->caret=s->origin;
             // A cancelled terminal search goes back to where it started.
@@ -1260,6 +1757,14 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     if (scope==S_COMMAND) {
         if (cmd==ESCAPE) shell->visible=false;
         shell_input(shell,text,cmd);
+        return;
+    }
+    // While a command's output shows, the copy key copies all of it and leaves it up.
+    if (cmd==COPY_OS && shell->visible && !shell->editing) {
+        a->interface_key=true;
+        if (!*shell->output) SDL_strlcpy(a->view.hint,"No output to copy",sizeof a->view.hint);
+        else if (SDL_SetClipboardText(shell->output)) SDL_strlcpy(a->view.hint,"Output copied",sizeof a->view.hint);
+        else error(a,SDL_GetError());
         return;
     }
     if (scope==S_FILE && (cmd==COPY_OS || cmd==CUT_OS)) { copy_editor(a,cmd==CUT_OS); return; }
@@ -1308,7 +1813,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         term->readline=a->map.readline_words;
         if (term->browsing) terminal_browse(term,false);
         if (cmd==TERM_ENTER && !term->pty) {
-            Terminal *next=terminal_open(term->cols,term->rows);
+            Terminal *next=terminal_open(term->cols,term->rows,term->start_dir);
             if (next) { terminal_close(term); old->terminal=next; }
             else error(a,SDL_GetError());
         } else if (cmd==PASTE) {
@@ -1401,10 +1906,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     if (scope!=S_FILE && !terminal_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
         (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
     if (cmd==NONE && printable && m->mode==INSERT) {
-        size_t pos=e->caret.cursor;
-        if (m->overwrite && pos<line_end(&e->doc,pos)) {
-            if (!replace(e,pos,next_char(&e->doc,pos),name)) error(a,"Out of memory.");
-        } else type_text(a,name);
+        if (!type_insert_text(e,name,a->map.auto_indent,m->overwrite)) error(a,"Out of memory.");
         return;
     }
     if (cmd<COMMAND_LINE) {
@@ -1424,6 +1926,11 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     m->pending=NONE;
     switch (cmd) {
     case JUMP_BACK: case JUMP_FORWARD: go_jump(a,cmd==JUMP_BACK); return;
+    case COMPLETE:
+        // Part of the typing, so "." brings the same word back.
+        a->interface_key=false;
+        if (scope==S_FILE && m->mode==INSERT) open_completion(a);
+        return;
     case RECORD_MACRO:
         if (a->view.recording) stop_recording(a);
         else if (!a->playing) a->macro_wait=cmd;
@@ -1434,6 +1941,8 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     case DEFINITION: ask_definition(a); return;
     case HOVER: ask_hover(a); return;
     case NEXT_ERROR: case PREVIOUS_ERROR: goto_problem(a,cmd==NEXT_ERROR); return;
+    case BOOKMARKS: show_bookmarks(a); return;
+    case BOOKMARK_ADD: add_bookmark(a); return;
     case GREP_WORD: {
         size_t end, start=word_at(&e->doc,e->caret.cursor,&end);
         if (end==start || end-start>=sizeof s->query) return;
@@ -1510,6 +2019,18 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         resize_pane(t,cmd==SIZE_UP || cmd==SIZE_DOWN,
                     (cmd==SIZE_LEFT || cmd==SIZE_UP) ? -a->map.resize_step : a->map.resize_step);
         return;
+    case LUA_EXECUTOR:
+        shell->visible=false;
+        a->lua_history.at=a->lua_history.count;
+        open_prompt(&a->view,ENTRY_LUA,"");
+        return;
+    case NEW_EXPLORER: case NEW_TERMINAL:
+        new_tool_tab(a,cmd==NEW_TERMINAL ? TERMINAL : EXPLORER,
+                     old->kind==PANEL_EXPLORER ? old->explorer.dir : NULL);
+        return;
+    case REVEAL_IN_EXPLORER:
+        if (scope==S_FILE || scope==S_IMAGE) reveal_in_explorer(a);
+        return;
     case NEW_TAB: new_tab(a); return;
     case CLOSE_TAB: close_tab(a); return;
     case NEW_WINDOW: if (!start_new_window()) error(a,SDL_GetError()); return;
@@ -1522,7 +2043,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
             error(a,"No space for another pane.");
             return;
         }
-        if (!start_panel(&page(a)->panels[t->count],cmd,old)) {
+        if (!start_panel(&page(a)->panels[t->count],cmd,old->kind==PANEL_EXPLORER ? old->explorer.dir : NULL)) {
             error(a,SDL_GetError());
             return;
         }
@@ -1539,6 +2060,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         return;
     default:
         if (cmd>=TAB_1 && cmd<=TAB_9) switch_tab(a,cmd-TAB_1);
+        if (cmd>=BOOKMARK_1 && cmd<=BOOKMARK_9) jump_bookmark(a,cmd-BOOKMARK_1);
         return;
     }
     changed_focus(a,old);
@@ -1560,10 +2082,16 @@ static void stop_recording(App *a) {
 }
 
 static bool add_step(Macro *macro,const char *text,bool printable) {
-    Step *grown=SDL_realloc(macro->steps,(macro->count+1)*sizeof *grown);
+    // Every key of a long Insert session lands here, so the list grows by doubling.
+    if (macro->count==macro->capacity) {
+        int capacity=macro->capacity ? 2*macro->capacity : 16;
+        Step *grown=SDL_realloc(macro->steps,(size_t)capacity*sizeof *grown);
+        if (!grown) return false;
+        macro->steps=grown;
+        macro->capacity=capacity;
+    }
     char *copy=SDL_strdup(text);
-    if (grown) macro->steps=grown;
-    if (!grown || !copy) { SDL_free(copy); return false; }
+    if (!copy) return false;
     macro->steps[macro->count++]=(Step){copy,printable};
     return true;
 }
@@ -1589,13 +2117,13 @@ static void repeat_change(App *a,unsigned times) {
 static void track(App *a,const char *text,bool printable) {
     if (resting(a)) {
         clear_macro(&a->typing);
-        a->change_panel=panel(a);
+        a->change_panel=panel(a)->id;
         a->change_from=panel(a)->editor.current;
     }
     a->interface_key=false;
     dispatch(a,text,printable);
     Panel *p=panel(a);
-    if (p->kind!=PANEL_EDITOR || p!=a->change_panel) { clear_macro(&a->typing); return; }
+    if (p->kind!=PANEL_EDITOR || p->id!=a->change_panel) { clear_macro(&a->typing); return; }
     // Keys such as save, or "." itself, are never part of a change.
     if (a->interface_key) return;
     add_step(&a->typing,text,printable);
@@ -1708,7 +2236,8 @@ static void key(App *a, SDL_KeyboardEvent k) {
 static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     View *v=&a->view;
     v->notice[0]=v->hint[0]=0;
-    if (v->file_action || v->search.mode || a->pointer_button) return;
+    completion_close(&v->completion);
+    if (v->file_action || v->search.mode || v->popup.kind || a->pointer_button) return;
     SDL_Keymod mods=SDL_GetModState();
     char token[48];
     SDL_snprintf(token,sizeof token,"%s%s%sMouse%u",
@@ -1767,7 +2296,7 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
 // Scroll the pane under the pointer without changing focus.
 static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     View *v=&a->view;
-    if (v->file_action || v->search.mode) return;
+    if (v->file_action || v->search.mode || v->popup.kind) return;
     Tab *tab=&page(a)->layout;
     int index=pane_at(tab,(int)wheel.mouse_x,(int)wheel.mouse_y);
     if (index<0) return;
@@ -1897,9 +2426,7 @@ static int ge_cursor(lua_State *L) {
     Panel *p=file_pane(L,app_for(L));
     const Document *d=&p->editor.doc;
     size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
-    lua_Integer line=1;
-    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) line++;
-    lua_pushinteger(L,line);
+    lua_pushinteger(L,line_of(d,cursor)+1);
     lua_pushinteger(L,(lua_Integer)(cursor-start)+1);
     return 2;
 }
@@ -2031,13 +2558,207 @@ static int ge_entry(lua_State *L) {
     return 1;
 }
 
+// Popups from Lua -------------------------------------------------------------------------------
+// ge.popup{...} opens a list. ge keeps the table and reads it again after each of its functions
+// runs, so a function can change popup.items or popup.title and the list shows the change.
+// Fields are read directly (rawget), so a table with metatables behaves as a plain one.
+
+static const char *const places[]={[OPEN_HERE]="here",[OPEN_RIGHT]="right",[OPEN_TAB]="tab"};
+
+// Field name of the table at index t onto the stack.
+static int raw_field(lua_State *L, int t, const char *name) {
+    lua_pushstring(L,name);
+    return lua_rawget(L,t);
+}
+
+// Read title, empty, numbered and items from the table at index t into the open popup.
+// On a mistake nothing changes and the message says what is wrong.
+static const char *read_popup(App *a, lua_State *L, int t) {
+    static char problem[160];
+    Popup *p=&a->view.popup;
+    int top=lua_gettop(L);
+    const char *texts[2]={NULL,NULL};
+    static const char *const text_fields[2]={"title","empty"};
+    for (int i=0;i<2;i++) {
+        int type=raw_field(L,t,text_fields[i]);
+        if (type!=LUA_TNIL && type!=LUA_TSTRING) {
+            SDL_snprintf(problem,sizeof problem,"popup %s must be a string",text_fields[i]);
+            lua_settop(L,top);
+            return problem;
+        }
+        texts[i]=lua_tostring(L,-1);
+    }
+    int type=raw_field(L,t,"numbered");
+    if (type!=LUA_TNIL && type!=LUA_TBOOLEAN) { lua_settop(L,top); return "popup numbered must be true or false"; }
+    bool numbered=lua_toboolean(L,-1);
+    type=raw_field(L,t,"items");
+    if (type!=LUA_TNIL && type!=LUA_TTABLE) { lua_settop(L,top); return "popup items must be a list"; }
+    int items=lua_gettop(L), n=type==LUA_TTABLE ? (int)lua_rawlen(L,items) : 0;
+    // Check every item before changing anything, so a mistake leaves the list as it was.
+    for (int i=1;i<=n;i++) {
+        int kind=lua_rawgeti(L,items,i);
+        bool fine=kind==LUA_TSTRING || kind==LUA_TNUMBER;
+        if (kind==LUA_TTABLE) {
+            int item=lua_gettop(L);
+            fine=raw_field(L,item,"text")==LUA_TSTRING;
+            int detail=raw_field(L,item,"detail");
+            fine=fine && (detail==LUA_TNIL || detail==LUA_TSTRING);
+        }
+        lua_settop(L,items);
+        if (!fine) {
+            SDL_snprintf(problem,sizeof problem,"popup item %d must be a string or {text=, detail=}",i);
+            lua_settop(L,top);
+            return problem;
+        }
+    }
+    SDL_strlcpy(p->title,texts[0] ? texts[0] : "",sizeof p->title);
+    SDL_strlcpy(p->empty,texts[1] ? texts[1] : "Nothing here",sizeof p->empty);
+    p->numbered=numbered;
+    int keep=p->selected;
+    popup_clear_rows(p);
+    for (int i=1;i<=n;i++) {
+        int item=lua_gettop(L)+1;
+        const char *text, *detail=NULL;
+        if (lua_rawgeti(L,items,i)==LUA_TTABLE) {
+            raw_field(L,item,"text");
+            raw_field(L,item,"detail");
+            text=lua_tostring(L,-2);
+            detail=lua_tostring(L,-1);
+        } else text=lua_tostring(L,-1);
+        bool added=popup_add(p,text,detail);
+        lua_settop(L,items);
+        if (!added) { lua_settop(L,top); return "out of memory"; }
+    }
+    popup_select(p,keep);
+    lua_settop(L,top);
+    return NULL;
+}
+
+// Push items[index+1] of the popup table at t, or nil.
+static void push_item(lua_State *L, int t, int index) {
+    if (raw_field(L,t,"items")==LUA_TTABLE && index>=0) {
+        lua_rawgeti(L,-1,index+1);
+        lua_remove(L,-2);
+    } else {
+        lua_pop(L,1);
+        lua_pushnil(L);
+    }
+}
+
+// After one of the popup's functions ran: show what it changed, if the popup is still open.
+static void reread_popup(App *a, unsigned serial) {
+    Popup *p=&a->view.popup;
+    lua_State *L=a->map.lua;
+    if (p->kind!=POPUP_LUA || p->serial!=serial || !L) return;
+    lua_rawgeti(L,LUA_REGISTRYINDEX,p->ref);
+    const char *problem=read_popup(a,L,lua_gettop(L));
+    lua_pop(L,1);
+    if (problem) error(a,problem);
+}
+
+// Close the popup. Cancelling it (Escape) runs a Lua popup's on_close first.
+static void close_popup(App *a, bool cancelled) {
+    Popup *p=&a->view.popup;
+    lua_State *L=a->map.lua;
+    if (p->kind!=POPUP_LUA || !L) { popup_close(p); return; }
+    bool call=false;
+    if (cancelled) {
+        lua_rawgeti(L,LUA_REGISTRYINDEX,p->ref);
+        raw_field(L,lua_gettop(L),"on_close");
+        lua_remove(L,-2);
+        call=lua_isfunction(L,-1);
+        if (!call) lua_pop(L,1);
+    }
+    luaL_unref(L,LUA_REGISTRYINDEX,p->ref);
+    popup_close(p);
+    if (call) call_lua(a,0);
+}
+
+// A key the popup's keys table names: call its function with the row, the item and the popup.
+static bool lua_popup_key(App *a, const char *token) {
+    Popup *p=&a->view.popup;
+    lua_State *L=a->map.lua;
+    if (p->kind!=POPUP_LUA || !L) return false;
+    int base=lua_gettop(L);
+    lua_rawgeti(L,LUA_REGISTRYINDEX,p->ref);
+    if (raw_field(L,base+1,"keys")!=LUA_TTABLE || raw_field(L,base+2,token)!=LUA_TFUNCTION) {
+        lua_settop(L,base);
+        return false;
+    }
+    if (p->count) lua_pushinteger(L,p->selected+1);
+    else lua_pushnil(L);
+    push_item(L,base+1,p->count ? p->selected : -1);
+    lua_pushvalue(L,base+1);
+    // Leave just the function and its three arguments.
+    lua_remove(L,base+2);
+    lua_remove(L,base+1);
+    unsigned serial=p->serial;
+    a->interface_key=true;
+    call_lua(a,3);
+    reread_popup(a,serial);
+    return true;
+}
+
+// Return on a row: close the popup, then call on_choose(index, item, where).
+static void lua_choose(App *a, int index, OpenTarget target) {
+    Popup *p=&a->view.popup;
+    lua_State *L=a->map.lua;
+    int base=lua_gettop(L);
+    lua_rawgeti(L,LUA_REGISTRYINDEX,p->ref);
+    bool call=raw_field(L,base+1,"on_choose")==LUA_TFUNCTION;
+    lua_pushinteger(L,index+1);
+    push_item(L,base+1,index);
+    lua_pushstring(L,places[target]);
+    lua_remove(L,base+1);
+    luaL_unref(L,LUA_REGISTRYINDEX,p->ref);
+    popup_close(p);
+    if (call) call_lua(a,3);
+    else lua_settop(L,base);
+}
+
+// ge.popup{title=, items=, numbered=, selected=, empty=, on_choose=, on_close=, keys=}
+static int ge_popup(lua_State *L) {
+    App *a=app_for(L);
+    luaL_checktype(L,1,LUA_TTABLE);
+    Popup *p=&a->view.popup;
+    // A new popup replaces the old one without its on_close.
+    close_popup(a,false);
+    popup_open(p,POPUP_LUA,"","",false);
+    const char *problem=read_popup(a,L,1);
+    if (problem) {
+        popup_close(p);
+        return luaL_error(L,"%s",problem);
+    }
+    if (raw_field(L,1,"selected")==LUA_TNUMBER) popup_select(p,(int)lua_tointeger(L,-1)-1);
+    lua_pop(L,1);
+    lua_pushvalue(L,1);
+    p->ref=luaL_ref(L,LUA_REGISTRYINDEX);
+    return 0;
+}
+
+// ge.popup_close(): close the Lua popup that is open, without its on_close.
+static int ge_popup_close(lua_State *L) {
+    App *a=app_for(L);
+    if (a->view.popup.kind==POPUP_LUA) close_popup(a,false);
+    return 0;
+}
+
+// ge.popup_select(n): move the selection to row n (from 1).
+static int ge_popup_select(lua_State *L) {
+    App *a=app_for(L);
+    lua_Integer n=luaL_checkinteger(L,1);
+    if (a->view.popup.kind==POPUP_LUA) popup_select(&a->view.popup,(int)SDL_clamp(n,1,100000)-1);
+    return 0;
+}
+
 static void lua_api(lua_State *L, void *user) {
     static const luaL_Reg functions[]={
         {"run",ge_run},{"message",ge_message},{"mode",ge_mode},{"path",ge_path},
         {"cursor",ge_cursor},{"set_cursor",ge_set_cursor},{"line",ge_line},
         {"line_count",ge_line_count},{"text",ge_text},{"selection",ge_selection},
         {"insert",ge_insert},{"set_line",ge_set_line},{"open",ge_open},{"shell",ge_shell},
-        {"entry",ge_entry},{NULL,NULL}
+        {"entry",ge_entry},{"popup",ge_popup},{"popup_close",ge_popup_close},
+        {"popup_select",ge_popup_select},{NULL,NULL}
     };
     lua_getglobal(L,"ge");
     lua_pushlightuserdata(L,user);
@@ -2045,8 +2766,28 @@ static void lua_api(lua_State *L, void *user) {
     lua_pop(L,1);
 }
 
+// Call the function under nargs arguments on the Lua stack. ge's functions work inside it, and
+// an error stops it and shows in the status bar. A function can lead to another (a key's function
+// choosing in a popup, say); reloading init.lua waits until the first one returns, as the state
+// they run in goes with it. Nothing may be left on the stack across this call for that reason.
+static void call_lua(App *a, int nargs) {
+    lua_State *L=a->map.lua;
+    bool first=!a->in_binding;
+    a->in_binding=true;
+    if (lua_pcall(L,nargs,0,0)!=LUA_OK) {
+        const char *why=lua_tostring(L,-1);
+        error(a,why ? why : "A Lua function failed.");
+        lua_pop(L,1);
+    }
+    if (!first) return;
+    a->in_binding=false;
+    if (a->reload_later) {
+        a->reload_later=false;
+        reload_map(a);
+    }
+}
+
 // A key bound to a function: call it with the count typed before the key (1 if none).
-// An error stops the function and shows in the status bar.
 static void run_binding(App *a, int ref) {
     lua_State *L=a->map.lua;
     if (!L) return;
@@ -2054,17 +2795,7 @@ static void run_binding(App *a, int ref) {
     a->view.modal.count=0;
     lua_rawgeti(L,LUA_REGISTRYINDEX,ref);
     lua_pushinteger(L,count ? count : 1);
-    a->in_binding=true;
-    if (lua_pcall(L,1,0,0)!=LUA_OK) {
-        const char *why=lua_tostring(L,-1);
-        error(a,why ? why : "The key's function failed.");
-        lua_pop(L,1);
-    }
-    a->in_binding=false;
-    if (a->reload_later) {
-        a->reload_later=false;
-        reload_map(a);
-    }
+    call_lua(a,1);
 }
 
 // Language servers -------------------------------------------------------------------------------
@@ -2118,7 +2849,7 @@ static bool language_servers(App *a) {
             int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,NULL) : -1;
             p->diagnostics=s>=0 && a->servers[s] ? lsp_diagnostics(a->servers[s],p->path) : NULL;
         }
-    if (changed) draw(&a->view);
+    if (changed) a->redraw=true;
     return busy;
 }
 
@@ -2133,10 +2864,9 @@ static Lsp *server_at_cursor(App *a, int *server, int *line, int *col) {
     // The server must see the latest text before it can answer about it.
     const Document *d=&p->editor.doc;
     lsp_sync(l,p->path,language,d,true);
-    size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
-    *line=0;
-    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) (*line)++;
-    *col=(int)(cursor-start);
+    size_t cursor=p->editor.caret.cursor;
+    *line=line_of(d,cursor);
+    *col=(int)(cursor-line_start(d,cursor));
     *server=s;
     return l;
 }
@@ -2146,9 +2876,8 @@ static void goto_problem(App *a, bool next) {
     Panel *p=panel(a);
     const FileDiagnostics *f=p->kind==PANEL_EDITOR ? p->diagnostics : NULL;
     const Document *d=&p->editor.doc;
-    size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
-    int line=0, col=(int)(cursor-start);
-    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) line++;
+    size_t cursor=p->editor.caret.cursor;
+    int line=line_of(d,cursor), col=(int)(cursor-line_start(d,cursor));
     // Positions as one number, so "after the cursor" is a single comparison.
     long here=(long)line*100000+col, best=-1, wrap=-1;
     for (int i=0; f && i<f->count; i++) {
@@ -2188,7 +2917,7 @@ static void ask_definition(App *a) {
         SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
         return;
     }
-    a->definition_from=panel(a);
+    a->definition_from=panel(a)->id;
     a->definition_server=s;
 }
 
@@ -2201,7 +2930,7 @@ static void ask_hover(App *a) {
         SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
         return;
     }
-    a->hover_from=panel(a);
+    a->hover_from=panel(a)->id;
     a->hover_server=s;
 }
 
@@ -2212,8 +2941,8 @@ static void take_hover(App *a) {
     bool answered;
     char *text=l ? lsp_take_hover(l,&answered) : NULL;
     if (!l || !answered) return;
-    bool here=a->hover_from==panel(a);
-    a->hover_from=NULL;
+    bool here=a->hover_from==panel(a)->id;
+    a->hover_from=0;
     SDL_free(a->view.hover);
     a->view.hover=NULL;
     if (!here) SDL_free(text);
@@ -2229,9 +2958,10 @@ static void take_definition(App *a) {
     char path[1024];
     int line,col;
     if (!l || !lsp_take_definition(l,&found,path,sizeof path,&line,&col)) return;
-    Panel *p=a->definition_from;
-    a->definition_from=NULL;
-    if (p!=panel(a)) return;
+    bool here=a->definition_from==panel(a)->id;
+    a->definition_from=0;
+    if (!here) return;
+    Panel *p=panel(a);
     if (!found) { SDL_strlcpy(a->view.hint,"No definition found",sizeof a->view.hint); return; }
     push_jump(a,p->editor.caret.cursor);
     if (!lsp_same_file(l,path,p->path)) {
@@ -2267,16 +2997,17 @@ int main(int argc, char **argv) {
         picked_event=SDL_RegisterEvents(1);
         SDL_ShowOpenFolderDialog(folder_picked,NULL,a.window,NULL,false);
     } else if (argc>1) open_start(&a,argv[1]);
-    draw(&a.view);
+    show(&a);
     SDL_Event event;
     bool running=true;
+    // Events only mark the window as changed; next_event draws it once they have all been handled.
     while (running && next_event(&a,&event)) {
         if (lsp_event && event.type==lsp_event) {
             // A server answered. Background work has taken it in; a definition may be waiting.
             language_servers(&a);
             take_definition(&a);
             take_hover(&a);
-            draw(&a.view);
+            a.redraw=true;
             continue;
         }
         if (picked_event && event.type==picked_event) {
@@ -2286,7 +3017,7 @@ int main(int argc, char **argv) {
             else running=false;
             SDL_free(path);
             picked_event=0;
-            if (running) draw(&a.view);
+            if (running) a.redraw=true;
             continue;
         }
         switch (event.type) {
@@ -2340,16 +3071,25 @@ int main(int argc, char **argv) {
             if (a.view.file_action) continue;
             refresh_explorers(&a);
             break;
+        case SDL_EVENT_RENDER_DEVICE_RESET:
+            // The graphics device lost what it held, so text is rendered again as it is needed.
+            text_cache_clear(a.view.text);
+            break;
         case SDL_EVENT_WINDOW_EXPOSED: case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: break;
         default: continue;
         }
-        if (running) draw(&a.view);
+        if (running) a.redraw=true;
     }
     search_reset(&a.view.search);
+    popup_close(&a.view.popup);
+    note_bookmarks(&a,NULL);
+    bookmarks_free(&a.marks);
     shell_destroy(&a.view.shell);
     for (int i=0;i<MAX_SERVERS;i++) lsp_stop(a.servers[i]);
     SDL_free(a.view.hover);
+    completion_close(&a.view.completion);
+    history_clear(&a.lua_history);
     free_config(&a.map);
     for (int i=0;i<a.jump_count;i++) SDL_free(a.jumps[i].path);
     for (int i=0;i<MACROS;i++) clear_macro(&a.macros[i]);
@@ -2360,6 +3100,7 @@ int main(int argc, char **argv) {
     if (a.view.ui_font) TTF_CloseFont(a.view.ui_font);
     TTF_CloseFont(a.view.font);
     backdrop_clear(&a.view.backdrop);
+    text_cache_destroy(a.view.text);
     SDL_DestroyRenderer(a.view.renderer);
     SDL_DestroyWindow(a.window);
     TTF_Quit();

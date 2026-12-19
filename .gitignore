@@ -1,5 +1,6 @@
 build
 ge.exe
+ge.pdb
 ge
 .gala_build
 compile_commands.json

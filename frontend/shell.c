@@ -64,8 +64,7 @@ finish:
 }
 
 void shell_destroy(Shell *s) {
-    for (int i=0; i<s->history_count; i++) SDL_free(s->history[i]);
-    s->history_count=0;
+    history_clear(&s->history);
     if (s->pipe) CloseHandle(s->pipe);
     if (s->process) CloseHandle(s->process);
     s->process=s->pipe=NULL;
@@ -130,53 +129,63 @@ void shell_poll(Shell *s) {
 }
 
 void shell_destroy(Shell *s) {
-    for (int i=0; i<s->history_count; i++) SDL_free(s->history[i]);
-    s->history_count=0;
+    history_clear(&s->history);
     if (s->process) SDL_DestroyProcess(s->process);
     s->process=NULL;
 }
 #endif
 
 // Keep a command for Up to bring back, unless it repeats the last one.
-static void remember(Shell *s) {
-    if (!*s->command || (s->history_count && !strcmp(s->history[s->history_count-1],s->command))) return;
-    char *copy=SDL_strdup(s->command);
+void history_remember(CommandHistory *h,const char *command) {
+    if (!*command || (h->count && !strcmp(h->entries[h->count-1],command))) return;
+    char *copy=SDL_strdup(command);
     if (!copy) return;
-    if (s->history_count==(int)SDL_arraysize(s->history)) {
-        SDL_free(s->history[0]);
-        memmove(s->history,s->history+1,(SDL_arraysize(s->history)-1)*sizeof *s->history);
-        s->history_count--;
+    if (h->count==(int)SDL_arraysize(h->entries)) {
+        SDL_free(h->entries[0]);
+        memmove(h->entries,h->entries+1,(h->count-1)*sizeof *h->entries);
+        h->count--;
     }
-    s->history[s->history_count++]=copy;
+    h->entries[h->count++]=copy;
 }
 
-// Up goes back through earlier commands; Down comes forward to what was being typed.
-static void recall(Shell *s, bool back) {
-    int at=s->history_at+(back ? -1 : 1);
-    if (at<0 || at>s->history_count) return;
-    if (s->history_at==s->history_count) SDL_strlcpy(s->draft,s->command,sizeof s->draft);
-    SDL_strlcpy(s->command,at==s->history_count ? s->draft : s->history[at],sizeof s->command);
-    s->history_at=at;
-    s->cursor=s->anchor=strlen(s->command);
+// Down past the newest entry restores the text present before the first Up.
+const char *history_recall(CommandHistory *h,const char *draft,bool back) {
+    int at=h->at+(back ? -1 : 1);
+    if (at<0 || at>h->count) return NULL;
+    if (h->at==h->count) SDL_strlcpy(h->draft,draft,sizeof h->draft);
+    h->at=at;
+    return at==h->count ? h->draft : h->entries[at];
+}
+
+void history_clear(CommandHistory *h) {
+    for (int i=0;i<h->count;i++) SDL_free(h->entries[i]);
+    *h=(CommandHistory){0};
 }
 
 void shell_open(Shell *s) {
     s->editing=true;
     s->command[0]=0;
     s->cursor=s->anchor=0;
-    s->history_at=s->history_count;
+    s->history.at=s->history.count;
 }
 
 void shell_input(Shell *s, const char *token, Command cmd) {
     if (cmd==ESCAPE) { s->editing=false; return; }
     if (cmd==ACCEPT) {
-        remember(s);
+        history_remember(&s->history,s->command);
         shell_start(s);
         return;
     }
     // Backspace in an empty prompt closes it.
     if (cmd==ERASE && !*s->command) { s->editing=false; return; }
-    if (cmd==MOVE_UP || cmd==MOVE_DOWN) { recall(s,cmd==MOVE_UP); return; }
+    if (cmd==MOVE_UP || cmd==MOVE_DOWN) {
+        const char *entry=history_recall(&s->history,s->command,cmd==MOVE_UP);
+        if (entry) {
+            SDL_strlcpy(s->command,entry,sizeof s->command);
+            s->cursor=s->anchor=strlen(s->command);
+        }
+        return;
+    }
     char *clip=NULL;
     if (cmd==PASTE) {
         if (!(clip=SDL_GetClipboardText())) return;

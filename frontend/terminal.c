@@ -118,11 +118,13 @@ void terminal_limit(Terminal *t,int lines) {
     t->scroll=SDL_min(t->scroll,keep);
 }
 
-Terminal *terminal_open(int cols,int rows) {
+Terminal *terminal_open(int cols,int rows,const char *dir) {
     Terminal *t=SDL_calloc(1,sizeof *t);
     if (!t) return NULL;
-    t->pty=pty_open(cols,rows);
-    if (!t->pty) { SDL_free(t); return NULL; }
+    t->start_dir=dir ? SDL_strdup(dir) : NULL;
+    if (dir && !t->start_dir) { SDL_free(t); return NULL; }
+    t->pty=pty_open(cols,rows,dir);
+    if (!t->pty) { SDL_free(t->start_dir); SDL_free(t); return NULL; }
     t->cols=cols;
     t->rows=rows;
     t->vt=vterm_new(rows,cols);
@@ -139,6 +141,7 @@ Terminal *terminal_open(int cols,int rows) {
 void terminal_close(Terminal *t) {
     if (!t) return;
     pty_close(t->pty);
+    SDL_free(t->start_dir);
     free_history(t);
     SDL_free(t->history);
     vterm_free(t->vt);

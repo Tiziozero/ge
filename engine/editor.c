@@ -48,17 +48,33 @@ size_t line_end(const Document *d, size_t pos) {
     return pos;
 }
 
+static int tab_width = 4;
+
+void set_tab_width(int width) {
+    tab_width = width < 1 ? 1 : width;
+}
+
+size_t tab_stop(size_t col) {
+    return col + tab_width - col%tab_width;
+}
+
+int line_of(const Document *d, size_t pos) {
+    int line = 0;
+    for (const char *c = d->bytes; (c = memchr(c,'\n',(size_t)(d->bytes+pos-c))); c++) line++;
+    return line;
+}
+
 size_t column(const Document *d, size_t pos) {
     size_t col = 0;
     for (size_t i = line_start(d,pos); i < pos; i = next_char(d,i))
-        col += d->bytes[i] == '\t' ? 4 - col%4 : 1;
+        col = d->bytes[i] == '\t' ? tab_stop(col) : col+1;
     return col;
 }
 
 size_t at_column(const Document *d, size_t start, size_t col) {
     size_t end = line_end(d,start), x = 0;
     while (start < end && x < col) {
-        x += d->bytes[start] == '\t' ? 4 - x%4 : 1;
+        x = d->bytes[start] == '\t' ? tab_stop(x) : x+1;
         if (x > col) break;
         start = next_char(d,start);
     }
@@ -83,6 +99,7 @@ static bool apply(Editor *e, size_t first, size_t last, const char *text) {
     d->length = length;
     d->dirty = true;
     d->changes++;
+    if (first < d->edited_from) d->edited_from = first;
     Pane *p=focused(e);
     if (p->cursor > last) p->cursor = p->cursor - (last-first) + n;
     else if (p->cursor >= first) p->cursor = first+n;

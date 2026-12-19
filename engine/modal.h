@@ -1,7 +1,7 @@
 #pragma once
 #include "editor.h"
 
-typedef enum { S_GLOBAL,S_FILE,S_EXPLORER,S_IMAGE,S_TERMINAL,S_SEARCH,S_COMMAND,S_FILENAME,S_FILTER } Scope;
+typedef enum { S_GLOBAL,S_FILE,S_EXPLORER,S_IMAGE,S_TERMINAL,S_SEARCH,S_COMMAND,S_FILENAME,S_FILTER,S_POPUP,S_COMPLETE,SCOPE_COUNT } Scope;
 typedef enum { NORMAL, INSERT, VISUAL, LINES, ANY } Mode;
 typedef enum {
     NONE, ESCAPE, ENTER_INSERT, APPEND, INDENT_INSERT, END_INSERT,
@@ -23,7 +23,9 @@ typedef enum {
     CREATE_ENTRY, CREATE_FOLDER, RENAME_ENTRY, DELETE_ENTRY, TERM_ENTER, POINTER_SELECT, POINTER_MOVE,
     COPY_FILES, PUT_FILES, CUT_OS, COPY_PATH, MOVE_TO, MARK_ENTRY, MARK_ALL, EXTEND_UP, EXTEND_DOWN,
     SORT_DIR, TOGGLE_HIDDEN, POINTER_TOGGLE, POINTER_RANGE,
-    JUMP_BACK, JUMP_FORWARD, RECORD_MACRO, PLAY_MACRO, REPLAY_MACRO, GREP_WORD, SEARCH_BACK, REPEAT_CHANGE, NEXT_TAB, PREVIOUS_TAB, NEW_WINDOW, FULLSCREEN, DEFINITION, HOVER, NEXT_ERROR, PREVIOUS_ERROR, RUN_LUA, COMMAND_COUNT
+    JUMP_BACK, JUMP_FORWARD, RECORD_MACRO, PLAY_MACRO, REPLAY_MACRO, GREP_WORD, SEARCH_BACK, REPEAT_CHANGE, NEXT_TAB, PREVIOUS_TAB, NEW_WINDOW, FULLSCREEN, DEFINITION, HOVER, NEXT_ERROR, PREVIOUS_ERROR,
+    BOOKMARKS, BOOKMARK_ADD, BOOKMARK_1, BOOKMARK_2, BOOKMARK_3, BOOKMARK_4, BOOKMARK_5, BOOKMARK_6, BOOKMARK_7, BOOKMARK_8, BOOKMARK_9,
+    COMMAND_PALETTE, LUA_EXECUTOR, NEW_TERMINAL, NEW_EXPLORER, REVEAL_IN_EXPLORER, COMPLETE, RUN_LUA, COMMAND_COUNT
 } Command;
 
 typedef struct {
@@ -92,6 +94,7 @@ typedef struct {
 typedef struct {
     Binding entries[1024];
     int count, font_size, resize_step;
+    int tab_width;         /* columns a tab character spans */
     bool borderless; /* no title bar or frame from the system */
     int scroll_margin;     /* lines kept between the cursor and the top or bottom edge */
     bool center_half_page; /* half-page moves put the cursor in the middle of the pane */
@@ -117,4 +120,5 @@ void normalize(Modal *m, Editor *e);
 size_t word_at(const Document *d, size_t pos, size_t *end);
 size_t word_edge(const char *s, size_t length, size_t pos, bool back);
 int edit_line(char *text, size_t capacity, size_t *cursor, size_t *anchor, const char *typed, Command cmd);
+bool type_insert_text(Editor *e,const char *text,bool auto_indent,bool overwrite);
 bool execute(Modal *m, Editor *e, Command cmd);

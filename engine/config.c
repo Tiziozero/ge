@@ -6,35 +6,67 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *names[] = {
-    "none","normal","insert","append","insert_indent","append_end",
-    "visual","visual_line","cut","cut_back","substitute","change_line",
-    "delete","change","delete_end","change_end",
-    "left","right","up","down","line_start","line_end","word","back_word","word_end","find_char","find_back","till","till_back","first_line","last_line",
-    "big_word","big_back_word","big_word_end","match_pair","screen_top","screen_bottom","first_match","next_use",
-    "paragraph_up","paragraph_down","line_text","repeat_find","reverse_find",
-    "backspace","delete_next","newline","tab",
-    "open_below","open_above","yank","yank_line","put_after","put_before",
-    "undo","redo","other_branch","replace_char","join_lines","replace_mode",
-    "swap_case","indent","outdent","lines_up","lines_down","center_view",
-    "delete_word_back","delete_word","delete_to_line_start","word_left","word_right","file_start","file_end","smart_home",
-    "command","open","save","save_as","paste","split_right","split_down","cycle","close_view",
-    "focus_left","focus_right","focus_up","focus_down","new_tab","close_tab",
-    "tab_1","tab_2","tab_3","tab_4","tab_5","tab_6","tab_7","tab_8","tab_9",
-    "explorer","terminal","size_left","size_right","size_up","size_down","half_down","half_up","find","find_next","find_prev","find_file","grep","copy_os",
-    "zoom_in","zoom_out","zoom_reset","swap_left","swap_right","swap_up","swap_down","reload",
-    "accept","open_right","open_tab","parent","refresh","filter","clear_filter",
-    "create_file","create_folder","rename","delete_file","terminal_enter","pointer_select","pointer_move",
-    "copy","put","cut_os","copy_path","move_to","mark","mark_all","extend_up","extend_down",
-    "sort","toggle_hidden","pointer_toggle","pointer_range",
-    "jump_back","jump_forward","record_macro","play_macro","replay_macro","grep_word","search_back","repeat_change","next_tab","previous_tab","open_folder_window","fullscreen",
-    "definition","hover","next_error","previous_error","<function>"
+// Each name is written beside its command, so adding a command anywhere in the enum cannot
+// shift the names of the ones after it. load_config checks that none was left out.
+static const char *const names[COMMAND_COUNT] = {
+    [NONE]="none", [ESCAPE]="normal", [ENTER_INSERT]="insert", [APPEND]="append",
+    [INDENT_INSERT]="insert_indent", [END_INSERT]="append_end", [SELECT_CHAR]="visual",
+    [SELECT_LINE]="visual_line", [CUT]="cut", [CUT_BACK]="cut_back", [SUBSTITUTE]="substitute",
+    [CHANGE_LINE]="change_line", [DELETE_OP]="delete", [CHANGE_OP]="change", [DELETE_END]="delete_end",
+    [CHANGE_END]="change_end", [MOVE_LEFT]="left", [MOVE_RIGHT]="right", [MOVE_UP]="up",
+    [MOVE_DOWN]="down", [START]="line_start", [FINISH]="line_end", [WORD_F]="word",
+    [BACK_WORD]="back_word", [WORD_END]="word_end", [CHAR_F]="find_char", [CHAR_BACK]="find_back",
+    [TILL_F]="till", [TILL_BACK]="till_back", [FIRST_LINE]="first_line", [LAST_LINE]="last_line",
+    [BIG_WORD]="big_word", [BIG_BACK]="big_back_word", [BIG_END]="big_word_end",
+    [MATCH_PAIR]="match_pair", [SCREEN_TOP]="screen_top", [SCREEN_BOTTOM]="screen_bottom",
+    [FIRST_MATCH]="first_match", [NEXT_USE]="next_use", [PARAGRAPH_UP]="paragraph_up",
+    [PARAGRAPH_DOWN]="paragraph_down", [LINE_TEXT]="line_text", [REPEAT_SEEK]="repeat_find",
+    [REVERSE_SEEK]="reverse_find", [ERASE]="backspace", [REMOVE_NEXT]="delete_next",
+    [NEWLINE]="newline", [TAB_CHAR]="tab", [BELOW]="open_below", [ABOVE]="open_above", [YANK]="yank",
+    [YANK_LINE]="yank_line", [PUT_AFTER]="put_after", [PUT_BEFORE]="put_before", [UNDO_EDIT]="undo",
+    [REDO_EDIT]="redo", [OTHER_BRANCH]="other_branch", [REPLACE_CHAR]="replace_char",
+    [JOIN_LINES]="join_lines", [REPLACE_MODE]="replace_mode", [SWAP_CASE]="swap_case",
+    [INDENT]="indent", [OUTDENT]="outdent", [LINES_UP]="lines_up", [LINES_DOWN]="lines_down",
+    [CENTER_VIEW]="center_view", [ERASE_WORD]="delete_word_back", [REMOVE_WORD]="delete_word",
+    [ERASE_LINE]="delete_to_line_start", [WORD_LEFT]="word_left", [WORD_RIGHT]="word_right",
+    [TOP_OF_FILE]="file_start", [END_OF_FILE]="file_end", [SMART_HOME]="smart_home",
+    [COMMAND_LINE]="command", [OPEN_FILE]="open", [SAVE_FILE]="save", [SAVE_AS]="save_as",
+    [PASTE]="paste", [SPLIT_RIGHT]="split_right", [SPLIT_DOWN]="split_down", [CYCLE]="cycle",
+    [CLOSE_VIEW]="close_view", [FOCUS_LEFT]="focus_left", [FOCUS_RIGHT]="focus_right",
+    [FOCUS_UP]="focus_up", [FOCUS_DOWN]="focus_down", [NEW_TAB]="new_tab", [CLOSE_TAB]="close_tab",
+    [TAB_1]="tab_1", [TAB_2]="tab_2", [TAB_3]="tab_3", [TAB_4]="tab_4", [TAB_5]="tab_5",
+    [TAB_6]="tab_6", [TAB_7]="tab_7", [TAB_8]="tab_8", [TAB_9]="tab_9", [EXPLORER]="explorer",
+    [TERMINAL]="terminal", [SIZE_LEFT]="size_left", [SIZE_RIGHT]="size_right", [SIZE_UP]="size_up",
+    [SIZE_DOWN]="size_down", [HALF_DOWN]="half_down", [HALF_UP]="half_up", [FIND_TEXT]="find",
+    [FIND_NEXT]="find_next", [FIND_PREV]="find_prev", [FIND_FILE]="find_file", [GREP_FILES]="grep",
+    [COPY_OS]="copy_os", [ZOOM_IN]="zoom_in", [ZOOM_OUT]="zoom_out", [ZOOM_RESET]="zoom_reset",
+    [SWAP_LEFT]="swap_left", [SWAP_RIGHT]="swap_right", [SWAP_UP]="swap_up", [SWAP_DOWN]="swap_down",
+    [RELOAD]="reload", [ACCEPT]="accept", [ACCEPT_RIGHT]="open_right", [ACCEPT_TAB]="open_tab",
+    [PARENT_DIR]="parent", [REFRESH_DIR]="refresh", [FILTER_DIR]="filter",
+    [CLEAR_FILTER]="clear_filter", [CREATE_ENTRY]="create_file", [CREATE_FOLDER]="create_folder",
+    [RENAME_ENTRY]="rename", [DELETE_ENTRY]="delete_file", [TERM_ENTER]="terminal_enter",
+    [POINTER_SELECT]="pointer_select", [POINTER_MOVE]="pointer_move", [COPY_FILES]="copy",
+    [PUT_FILES]="put", [CUT_OS]="cut_os", [COPY_PATH]="copy_path", [MOVE_TO]="move_to",
+    [MARK_ENTRY]="mark", [MARK_ALL]="mark_all", [EXTEND_UP]="extend_up", [EXTEND_DOWN]="extend_down",
+    [SORT_DIR]="sort", [TOGGLE_HIDDEN]="toggle_hidden", [POINTER_TOGGLE]="pointer_toggle",
+    [POINTER_RANGE]="pointer_range", [JUMP_BACK]="jump_back", [JUMP_FORWARD]="jump_forward",
+    [RECORD_MACRO]="record_macro", [PLAY_MACRO]="play_macro", [REPLAY_MACRO]="replay_macro",
+    [GREP_WORD]="grep_word", [SEARCH_BACK]="search_back", [REPEAT_CHANGE]="repeat_change",
+    [NEXT_TAB]="next_tab", [PREVIOUS_TAB]="previous_tab", [NEW_WINDOW]="open_folder_window",
+    [FULLSCREEN]="fullscreen", [DEFINITION]="definition", [HOVER]="hover", [NEXT_ERROR]="next_error",
+    [PREVIOUS_ERROR]="previous_error", [BOOKMARKS]="bookmarks", [BOOKMARK_ADD]="bookmark_add",
+    [BOOKMARK_1]="bookmark_1", [BOOKMARK_2]="bookmark_2", [BOOKMARK_3]="bookmark_3",
+    [BOOKMARK_4]="bookmark_4", [BOOKMARK_5]="bookmark_5", [BOOKMARK_6]="bookmark_6",
+    [BOOKMARK_7]="bookmark_7", [BOOKMARK_8]="bookmark_8", [BOOKMARK_9]="bookmark_9",
+    [LUA_EXECUTOR]="lua_executor", [NEW_TERMINAL]="new_terminal", [NEW_EXPLORER]="new_explorer",
+    [REVEAL_IN_EXPLORER]="reveal_in_explorer", [COMMAND_PALETTE]="command_palette", [COMPLETE]="complete", [RUN_LUA]="<function>",
 };
 
-_Static_assert(sizeof names/sizeof names[0]==COMMAND_COUNT,"every command needs a name");
-
-static const char *scope_names[]={
-    "global","file","explorer","image","terminal","search","command","filename","filter",NULL
+static const char *const scope_names[SCOPE_COUNT+1]={
+    [S_GLOBAL]="global",[S_FILE]="file",[S_EXPLORER]="explorer",[S_IMAGE]="image",[S_TERMINAL]="terminal",
+    [S_SEARCH]="search",[S_COMMAND]="command",[S_FILENAME]="filename",[S_FILTER]="filter",[S_POPUP]="popup",
+    [S_COMPLETE]="complete",
+    [SCOPE_COUNT]=NULL
 };
 
 static const Theme rose_pine = {{
@@ -57,14 +89,39 @@ static const Theme classic = {{
     0x8ed7bd, 0x20252e, 0x365574, 0x48505d
 }, false, false};
 
-// The settings functions fill in the Keymap while init.lua loads. Afterwards it is gone,
-// so calling them from a key's function is an error rather than a crash.
+// Lua aliases and user-defined functions share this target across startup and live calls.
+typedef struct {
+    Keymap *map;
+    ApplySetting apply;
+    void *user;
+    bool loaded;
+} SettingsTarget;
+static char target_key;
+
+static SettingsTarget *settings(lua_State *L) {
+    SettingsTarget *target=lua_touserdata(L,lua_upvalueindex(1));
+    if (!target->map) luaL_error(L,"editor settings are inactive");
+    return target;
+}
+
 static Keymap *config(lua_State *L) {
-    lua_getfield(L,LUA_REGISTRYINDEX,"ge_loaded");
-    bool loaded=lua_toboolean(L,-1);
+    SettingsTarget *target=settings(L);
+    if (target->loaded) luaL_error(L,"keymaps, syntax definitions and language servers are registered in init.lua");
+    return target->map;
+}
+
+static const char *apply_setting(SettingsTarget *target,const char *name) {
+    return target->apply ? target->apply(target->user,name) : NULL;
+}
+
+void activate_settings(Keymap *map, ApplySetting apply, void *user) {
+    lua_State *L=map->lua;
+    lua_rawgetp(L,LUA_REGISTRYINDEX,&target_key);
+    SettingsTarget *target=lua_touserdata(L,-1);
+    target->map=map;
+    target->apply=apply;
+    target->user=user;
     lua_pop(L,1);
-    if (loaded) luaL_error(L,"settings and key maps only change while init.lua loads (reload it to change them)");
-    return lua_touserdata(L,lua_upvalueindex(1));
 }
 
 static const char *string_arg(lua_State *L,int index) {
@@ -76,8 +133,14 @@ static const char *string_arg(lua_State *L,int index) {
 }
 
 static int set_option(lua_State *L) {
-    Keymap *map=config(L);
+    SettingsTarget *target=settings(L);
+    Keymap *map=target->map;
     const char *name=string_arg(L,1);
+    // The native window and font calls can fail. Keep their committed values for rollback.
+    int old_size=map->font_size;
+    bool old_borderless=map->borderless;
+    char old_font[sizeof map->font];
+    if (!strcmp(name,"font")) strcpy(old_font,map->font);
     if (!strcmp(name,"theme")) {
         const char *theme=string_arg(L,2);
         if (!strcmp(theme,"rose-pine")) map->theme=rose_pine;
@@ -111,6 +174,10 @@ static int set_option(lua_State *L) {
         const char *font=string_arg(L,2);
         luaL_argcheck(L,strlen(font)<sizeof map->font,2,"font path too long");
         strcpy(map->font,font);
+    } else if (!strcmp(name,"tab_width")) {
+        lua_Integer value=luaL_checkinteger(L,2);
+        luaL_argcheck(L,value>=1 && value<=16,2,"tab_width must be 1..16");
+        map->tab_width=(int)value;
     } else if (!strcmp(name,"font_size") || !strcmp(name,"resize_step")) {
         lua_Integer value=luaL_checkinteger(L,2);
         if (!strcmp(name,"font_size")) {
@@ -121,6 +188,13 @@ static int set_option(lua_State *L) {
             map->resize_step=(int)value;
         }
     } else return luaL_error(L,"unknown option '%s'",name);
+    const char *problem=apply_setting(target,name);
+    if (problem) {
+        if (!strcmp(name,"font")) strcpy(map->font,old_font);
+        map->font_size=old_size;
+        map->borderless=old_borderless;
+        return luaL_error(L,"%s",problem);
+    }
     return 0;
 }
 
@@ -133,7 +207,9 @@ static int set_color(lua_State *L) {
     const char *hex=string_arg(L,2);
     luaL_argcheck(L,hex[0]=='#' && strlen(hex)==7 && strspn(hex+1,"0123456789abcdefABCDEF")==6,
                   2,"expected #RRGGBB");
-    config(L)->theme.colors[role]=(unsigned)strtoul(hex+1,NULL,16);
+    SettingsTarget *target=settings(L);
+    target->map->theme.colors[role]=(unsigned)strtoul(hex+1,NULL,16);
+    apply_setting(target,"theme");
     return 0;
 }
 
@@ -153,45 +229,53 @@ static int set_background(lua_State *L) {
     w.duration=1;
     w.tint=0xffffff;
     w.interval=300;
-    if (lua_isnoneornil(L,1)) { config(L)->wallpaper=w; return 0; }
-    const char *path=string_arg(L,1);
-    luaL_argcheck(L,strlen(path)<sizeof w.path,1,"path too long");
-    strcpy(w.path,path);
-    if (!lua_isnoneornil(L,2)) {
-        luaL_checktype(L,2,LUA_TTABLE);
-        lua_pushnil(L);
-        while (lua_next(L,2)) {
-            if (lua_type(L,-2)!=LUA_TSTRING) return luaL_error(L,"background options need names");
-            const char *key=lua_tostring(L,-2);
-            int k=-1;
-            for (int i=0;keys[i];i++) if (!strcmp(key,keys[i])) k=i;
-            if (k<0) return luaL_error(L,"unknown background option '%s'",key);
-            if (k==4) {
-                luaL_argcheck(L,lua_isboolean(L,-1),2,"shuffle must be true or false");
-                w.shuffle=lua_toboolean(L,-1);
-            } else if (k==0 || k==2 || k==5) {
-                if (lua_type(L,-1)!=LUA_TSTRING) return luaL_error(L,"background %s must be a string",key);
-                const char *value=lua_tostring(L,-1);
-                if (k==0) w.fit=(Fit)option_index(L,value,fits);
-                else if (k==5) w.transition=(Transition)option_index(L,value,shows);
-                else {
-                    if (value[0]!='#' || strlen(value)!=7 || strspn(value+1,"0123456789abcdefABCDEF")!=6)
-                        return luaL_error(L,"background tint must be #RRGGBB");
-                    w.tint=(unsigned)strtoul(value+1,NULL,16);
+    if (!lua_isnoneornil(L,1)) {
+        const char *path=string_arg(L,1);
+        luaL_argcheck(L,strlen(path)<sizeof w.path,1,"path too long");
+        strcpy(w.path,path);
+        if (!lua_isnoneornil(L,2)) {
+            luaL_checktype(L,2,LUA_TTABLE);
+            lua_pushnil(L);
+            while (lua_next(L,2)) {
+                if (lua_type(L,-2)!=LUA_TSTRING) return luaL_error(L,"background options need names");
+                const char *key=lua_tostring(L,-2);
+                int k=-1;
+                for (int i=0;keys[i];i++) if (!strcmp(key,keys[i])) k=i;
+                if (k<0) return luaL_error(L,"unknown background option '%s'",key);
+                if (k==4) {
+                    luaL_argcheck(L,lua_isboolean(L,-1),2,"shuffle must be true or false");
+                    w.shuffle=lua_toboolean(L,-1);
+                } else if (k==0 || k==2 || k==5) {
+                    if (lua_type(L,-1)!=LUA_TSTRING) return luaL_error(L,"background %s must be a string",key);
+                    const char *value=lua_tostring(L,-1);
+                    if (k==0) w.fit=(Fit)option_index(L,value,fits);
+                    else if (k==5) w.transition=(Transition)option_index(L,value,shows);
+                    else {
+                        if (value[0]!='#' || strlen(value)!=7 || strspn(value+1,"0123456789abcdefABCDEF")!=6)
+                            return luaL_error(L,"background tint must be #RRGGBB");
+                        w.tint=(unsigned)strtoul(value+1,NULL,16);
+                    }
+                } else {
+                    if (!lua_isnumber(L,-1)) return luaL_error(L,"background %s must be a number",key);
+                    double value=lua_tonumber(L,-1);
+                    double low=k==3 ? 1 : 0, high=k==1 ? 1 : k==3 ? 86400 : 10;
+                    if (!(value>=low && value<=high)) return luaL_error(L,"background %s must be %d..%d",key,(int)low,(int)high);
+                    if (k==1) w.opacity=(float)value;
+                    else if (k==3) w.interval=(int)value;
+                    else w.duration=(float)value;
                 }
-            } else {
-                if (!lua_isnumber(L,-1)) return luaL_error(L,"background %s must be a number",key);
-                double value=lua_tonumber(L,-1);
-                double low=k==3 ? 1 : 0, high=k==1 ? 1 : k==3 ? 86400 : 10;
-                if (value<low || value>high) return luaL_error(L,"background %s must be %g..%g",key,low,high);
-                if (k==1) w.opacity=(float)value;
-                else if (k==3) w.interval=(int)value;
-                else w.duration=(float)value;
+                lua_pop(L,1);
             }
-            lua_pop(L,1);
         }
     }
-    config(L)->wallpaper=w;
+    SettingsTarget *target=settings(L);
+    Wallpaper previous=target->map->wallpaper;
+    target->map->wallpaper=w;
+    const char *problem=apply_setting(target,"background");
+    if (problem) {
+        target->map->wallpaper=previous;
+        return luaL_error(L,"%s",problem);
+    }
     return 0;
 }
 
@@ -318,9 +402,11 @@ static int set_syntax(lua_State *L) {
     return 0;
 }
 
+const char *command_name(Command cmd) { return names[cmd]; }
+
 Command command_named(const char *name) {
     if (!strcmp(name,"cancel")) return ESCAPE;
-    for (int id=0;id<COMMAND_COUNT;id++) if (!strcmp(names[id],name)) return (Command)id;
+    for (int id=0;id<COMMAND_COUNT;id++) if (names[id] && !strcmp(names[id],name)) return (Command)id;
     return NONE;
 }
 
@@ -379,10 +465,13 @@ static int evaluate(lua_State *L) {
 
     static const luaL_Reg options[]={{"set",set_option},{"color",set_color},{"background",set_background},{"syntax",set_syntax},{"lsp",set_lsp},{NULL,NULL}};
     lua_newtable(L);
-    lua_pushlightuserdata(L,&load->map);
+    SettingsTarget *target=lua_newuserdatauv(L,sizeof *target,0);
+    *target=(SettingsTarget){.map=&load->map};
+    lua_pushvalue(L,-1);
+    lua_rawsetp(L,LUA_REGISTRYINDEX,&target_key);
     luaL_setfuncs(L,options,1);
     lua_newtable(L);
-    lua_pushlightuserdata(L,&load->map);
+    lua_rawgetp(L,LUA_REGISTRYINDEX,&target_key);
     lua_pushcclosure(L,set_keymap,1);
     lua_setfield(L,-2,"set");
     lua_setfield(L,-2,"keymap");
@@ -402,7 +491,12 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
 #else
     bool readline=true;
 #endif
-    ConfigLoad load={.map={.font_size=16,.resize_step=24,.theme=rose_pine,.scroll_margin=8,
+    for (int id=0;id<COMMAND_COUNT;id++)
+        if (!names[id]) {
+            snprintf(message,capacity,"Command %d has no name in config.c",id);
+            return false;
+        }
+    ConfigLoad load={.map={.font_size=16,.resize_step=24,.tab_width=4,.theme=rose_pine,.scroll_margin=8,
                            .center_half_page=true,.auto_indent=true,.readline_words=readline,
                            .scrollback=10000},
                      .source=source,.base=base,.length=length,.api=api,.user=user};
@@ -416,8 +510,11 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
     bool ok=lua_pcall(L,1,0,0)==LUA_OK;
     if (ok) {
         // Keys may call functions from init.lua, so its state lives on with the Keymap.
-        lua_pushboolean(L,1);
-        lua_setfield(L,LUA_REGISTRYINDEX,"ge_loaded");
+        lua_rawgetp(L,LUA_REGISTRYINDEX,&target_key);
+        SettingsTarget *target=lua_touserdata(L,-1);
+        target->map=NULL;
+        target->loaded=true;
+        lua_pop(L,1);
         load.map.lua=L;
         *out=load.map;
         return true;
@@ -429,6 +526,11 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
 }
 
 void free_config(Keymap *map) {
-    if (map->lua) lua_close(map->lua);
+    if (!map->lua) return;
+    lua_rawgetp(map->lua,LUA_REGISTRYINDEX,&target_key);
+    SettingsTarget *target=lua_touserdata(map->lua,-1);
+    target->map=NULL;
+    lua_pop(map->lua,1);
+    lua_close(map->lua);
     map->lua=NULL;
 }

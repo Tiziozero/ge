@@ -16,6 +16,7 @@ typedef struct { int line, col; } TermPos;
 
 typedef struct {
     Pty *pty;
+    char *start_dir;
     VTerm *vt;
     VTermScreen *screen;
     int rows, cols;
@@ -38,7 +39,7 @@ typedef struct {
 
 typedef enum { TERM_IGNORED, TERM_DONE, TERM_COPIED, TERM_COPY_FAILED, TERM_NOT_FOUND } TermResult;
 
-Terminal *terminal_open(int cols,int rows);
+Terminal *terminal_open(int cols,int rows,const char *dir);
 void terminal_close(Terminal *t);
 void terminal_size(Terminal *t,int cols,int rows);
 void terminal_limit(Terminal *t,int lines);

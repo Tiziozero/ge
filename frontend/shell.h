@@ -3,6 +3,16 @@
 #include <SDL3/SDL.h>
 
 typedef struct {
+    char *entries[50];
+    int count, at;
+    char draft[4096];
+} CommandHistory;
+
+void history_remember(CommandHistory *h,const char *command);
+const char *history_recall(CommandHistory *h,const char *draft,bool back);
+void history_clear(CommandHistory *h);
+
+typedef struct {
 #ifdef _WIN32
     void *process, *pipe;
 #else
@@ -10,9 +20,7 @@ typedef struct {
 #endif
     char command[4096], output[16384];
     size_t cursor, anchor;  /* where typing goes in command */
-    char *history[50];      /* earlier commands, oldest first */
-    int history_count, history_at;
-    char draft[4096];       /* what was being typed before going back through history */
+    CommandHistory history;
     char dir[1024]; /* where the command runs, or empty for the current directory */
     size_t used, received;
     bool editing, visible;

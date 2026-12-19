@@ -36,6 +36,9 @@ ge.set("scroll_margin", 8)
 ge.set("center_half_page", true)
 ge.set("auto_indent", true)
 
+-- How many columns a tab character spans on screen (1 to 16).
+ge.set("tab_width", 4)
+
 -- Lines a terminal keeps after they scroll off the top, for scrolling back (0 keeps none).
 ge.set("terminal_scrollback", 10000)
 
@@ -49,6 +52,10 @@ local theme = "black-pink"
 -- theme = "rose-pine"
 ge.set("theme", theme)
 ge.set("syntax", true)
+
+function set_theme(theme) 
+    ge.set("theme", theme)
+end
 
 -- Highlighting rules, one file per language in lua/syntax beside ge.exe.
 require("syntax.c")
@@ -76,8 +83,12 @@ ge.lsp { name = "ols", command = { "ols-x86_64-pc-windows-msvc.exe" }, languages
 --   shuffle:    true or false
 --   transition: "fade", "slide" or "none"
 --   duration:   seconds a transition takes
-ge.background("../_wp", { fit = "contain", opacity = 0.0, tint = "#ffd6e0",
-     interval = 30, shuffle = true, transition = "fade", duration = 1 })
+function bg_path(path, op)
+	ge.background(path, { fit = "contain", opacity = op, tint = "#ffd6e0",
+    		interval = 30, shuffle = true, transition = "fade", duration = 1 })
+end
+
+bg_path("../_wp", 0.0)
 
 -- Your own colors on top of rose-pine.
 if theme == "rose-pine" then
@@ -100,7 +111,7 @@ if theme == "rose-pine" then
 end
 
 -- map(scope, mode, key, action)
--- SCOPE: global, file, explorer, image, terminal, search, command, filename, filter
+-- SCOPE: global, file, explorer, image, terminal, search, command, filename, filter, complete
 -- MODE: all, normal, insert, visual. Commas join keys in a sequence.
 
 -- Alt. Focus, arrange and navigate the workspace.
@@ -145,10 +156,18 @@ map("global", "all", "Alt+Shift+g", "open_folder_window")
 map("file", "all", "Alt+d", "half_down")
 map("file", "all", "Alt+u", "half_up")
 map("file", "all", "Alt+f", "find")
+map("global", "all", "Ctrl+p", "command_palette")
+map("global", "all", "Ctrl+Shift+p", "lua_executor")
+map("global", "all", "Alt+Shift+t", "new_terminal")
+map("global", "all", "Alt+Shift+e", "new_explorer")
+map("file", "all", "Alt+Backspace", "reveal_in_explorer")
+map("image", "all", "Alt+Backspace", "reveal_in_explorer")
 map("global", "all", "Alt+p", "find_file")
 map("global", "all", "Alt+g", "grep")
 
 -- Command prompt. Alt+; works everywhere, even while typing or in a terminal.
+-- Its output stays up until you press Escape or Ctrl+c, or move to another pane or tab.
+-- While it shows, Ctrl+Shift+c copies all of it and leaves it up.
 map("global", "all", "Alt+;", "command")
 
 -- Ctrl+Shift. File actions and OS clipboard.
@@ -188,6 +207,15 @@ map("file", "all", "Ctrl+c", "normal")
 
 map("file", "insert", "Return", "newline")
 map("file", "insert", "Tab", "tab")
+
+-- Word completion. Ctrl+x lists the words in every open file that start with what is typed
+-- before the cursor, nearest first. While the list is open these keys come first; typing more of
+-- the word narrows it, and any other key closes it and does what it always does.
+map("file", "insert", "Ctrl+x", "complete")
+map("complete", "insert", "Ctrl+x", "down")
+map("complete", "insert", "Down", "down")
+map("complete", "insert", "Up", "up")
+map("complete", "insert", "Tab", "accept")
 map("file", "insert", "Backspace", "backspace")
 map("file", "insert", "Delete", "delete_next")
 
@@ -351,8 +379,8 @@ map("explorer", both, "d", "delete_file")
 
 -- Explorer: select, copy, cut, paste and move.
 map("explorer", both, "v", "visual")
+-- s marks. Space is not bound here, as it starts the Space keys below in every pane.
 map("explorer", both, "s", "mark")
-map("explorer", both, "Space", "mark")
 map("explorer", both, "Ctrl+a", "mark_all")
 map("explorer", both, "Shift+Up", "extend_up")
 map("explorer", both, "Shift+Down", "extend_down")
@@ -508,3 +536,80 @@ map("terminal", both, "/", "find")
 map("terminal", both, "?", "search_back")
 map("terminal", both, "n", "find_next")
 map("terminal", both, "N", "find_prev")
+
+-- Space keys, as a leader in Neovim: press Space, then the letter. They work in Normal mode in
+-- every pane; while typing, Space is just a space.
+
+-- Bookmarks: files to come back to, one list per project folder. The list grows as needed;
+-- Alt+Shift+1 to 9 open the first nine, and the popup opens any of them.
+map("global", "normal", "Space,a", "bookmark_add") -- the file in front, or the explorer's entry
+map("global", "normal", "Space,e", "bookmarks")    -- the list; Space e again closes it
+for i = 1, 9 do
+    map("file", "all", "Alt+Shift+" .. i, "bookmark_" .. i)
+    map("explorer", "all", "Alt+Shift+" .. i, "bookmark_" .. i)
+end
+
+-- Popups: the bookmarks, and lists made with ge.popup (below). 1 to 9 open a numbered row.
+map("popup", "normal", "j", "down")
+map("popup", "normal", "k", "up")
+map("popup", "normal", "Down", "down")
+map("popup", "normal", "Up", "up")
+map("popup", "normal", "Ctrl+j", "down")
+map("popup", "normal", "Ctrl+k", "up")
+map("popup", "normal", "g,g", "first_line")
+map("popup", "normal", "G", "last_line")
+map("popup", "normal", "Alt+d", "half_down")
+map("popup", "normal", "Alt+u", "half_up")
+map("popup", "normal", "Return", "accept")
+map("popup", "normal", "l", "accept")
+map("popup", "normal", "Ctrl+Return", "open_right")
+map("popup", "normal", "Shift+Return", "open_tab")
+map("popup", "normal", "Escape", "cancel")
+map("popup", "normal", "Ctrl+c", "cancel")
+map("popup", "normal", "q", "cancel")
+-- Bookmarks only: a adds a path, r changes the selected one (Tab completes both), d removes it,
+-- and Alt+Shift+j or k moves it down or up the list.
+map("popup", "normal", "a", "create_file")
+map("popup", "normal", "r", "rename")
+map("popup", "normal", "d", "delete_file")
+map("popup", "normal", "Delete", "delete_file")
+map("popup", "normal", "Alt+Shift+j", "lines_down")
+map("popup", "normal", "Alt+Shift+k", "lines_up")
+map("popup", "normal", "Alt+Shift+Down", "lines_down")
+map("popup", "normal", "Alt+Shift+Up", "lines_up")
+
+-- Popups from Lua. Inside a key's function, ge.popup{...} opens a list. Its fields:
+--   title      the heading
+--   items      strings, or tables with text= and detail= (dimmer, after the text), plus any
+--              fields of your own for your functions to use
+--   numbered   true to number the rows, so 1 to 9 pick one
+--   selected   the row to start on, from 1
+--   empty      what to show when there are no items
+--   on_choose  function(index, item, where): Return picked a row. The popup has closed by then.
+--              where is "here", "right" (Ctrl+Return) or "tab" (Shift+Return).
+--   on_close   function(): Escape closed the popup.
+--   keys       { ["key"] = function(index, item, popup) }: keys of its own while it is open,
+--              named as in map(), such as d or Ctrl+d. They come before the popup keys above.
+--              Change popup.items or popup.title inside one and the list updates afterwards.
+-- ge.popup_close() closes it without on_close; ge.popup_select(n) moves to row n.
+--
+-- Example: Space then p lists some actions and runs the one picked; d takes one off the list.
+local actions = {
+    { text = "Split right", detail = "Alt+v", action = "split_right" },
+    { text = "Split down", detail = "Alt+s", action = "split_down" },
+    { text = "Explorer", detail = "Alt+e", action = "explorer" },
+    { text = "Terminal", detail = "Alt+t", action = "terminal" },
+    { text = "Reload init.lua", detail = "F5", action = "reload" },
+}
+map("global", "normal", "Space,p", function()
+    ge.popup {
+        title = "Actions",
+        items = { table.unpack(actions) },
+        on_choose = function(_, item) ge.run(item.action) end,
+        keys = {
+            d = function(index, _, popup)
+                if index then table.remove(popup.items, index) end
+            end,
+        },
+    }
+end)

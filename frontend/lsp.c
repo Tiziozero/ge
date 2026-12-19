@@ -17,6 +17,8 @@ typedef struct {
     int version;
     Uint64 pending_since; /* when an unsent change was first noticed */
     bool seen;
+    char *text;           /* the text last sent, kept only while columns need converting */
+    size_t length;
 } Synced;
 
 Uint32 lsp_event;
@@ -36,6 +38,9 @@ struct Lsp {
     char root[1024]; /* the folder ge runs in: absolute, forward slashes, ending in / */
     int next_id, init_id, definition_id, hover_id;
     bool ready;
+    // The server counts columns in UTF-16 units (most characters 1, emoji and some rare ones 2)
+    // rather than in bytes as ge does. Servers that cannot choose always count this way.
+    bool utf16;
     bool answered, found;
     char *found_path;
     int found_line, found_col;
@@ -97,6 +102,60 @@ static void path_from_uri(const char *uri, char *out, size_t size) {
     out[n]=0;
     // file:///C:/x names C:/x on Windows.
     if (out[0]=='/' && out[1] && out[2]==':') memmove(out,out+1,strlen(out));
+}
+
+// Columns ----------------------------------------------------------------------------------------
+// ge counts columns in bytes. A server that counts in UTF-16 units needs them converted, using the
+// text of the line they are on.
+
+// The start of 0-based line in text, and its length without the line break.
+static const char *line_in(const char *text, size_t length, int line, size_t *n) {
+    const char *at=text, *end=text+length;
+    for (int i=0; i<line; i++) {
+        const char *next=memchr(at,'\n',(size_t)(end-at));
+        if (!next) { *n=0; return NULL; }
+        at=next+1;
+    }
+    const char *stop=memchr(at,'\n',(size_t)(end-at));
+    *n=(size_t)((stop ? stop : end)-at);
+    if (*n && at[*n-1]=='\r') (*n)--;
+    return at;
+}
+
+// Bytes in the UTF-8 character starting with lead, and the UTF-16 units it needs.
+static size_t char_bytes(unsigned char lead, int *units) {
+    *units=lead>=0xf0 ? 2 : 1;
+    return lead>=0xf0 ? 4 : lead>=0xe0 ? 3 : lead>=0xc0 ? 2 : 1;
+}
+
+static int units_to_bytes(const char *line, size_t n, int units) {
+    size_t at=0;
+    while (at<n && units>0) {
+        int used;
+        size_t step=char_bytes((unsigned char)line[at],&used);
+        at=SDL_min(at+step,n);
+        units-=used;
+    }
+    return (int)at;
+}
+
+static int bytes_to_units(const char *line, size_t n, int bytes) {
+    size_t at=0, stop=SDL_min((size_t)SDL_max(bytes,0),n);
+    int units=0;
+    while (at<stop) {
+        int used;
+        at+=char_bytes((unsigned char)line[at],&used);
+        units+=used;
+    }
+    return units;
+}
+
+// A server's column on a line of text, in bytes; or the other way when to_server is set.
+static int convert_column(const char *text, size_t length, int line, int col, bool to_server) {
+    size_t n;
+    const char *start=text ? line_in(text,length,line,&n) : NULL;
+    if (!start) return col;
+    return to_server ? bytes_to_units(start,n,col) : units_to_bytes(start,n,col);
 }
 
 // The server process --------------------------------------------------------------------------
@@ -358,7 +417,10 @@ void lsp_stop(Lsp *l) {
         cJSON_Delete(m->json);
         SDL_free(m);
     }
-    for (int i=0; i<l->file_count; i++) SDL_free(l->files[i].path);
+    for (int i=0; i<l->file_count; i++) {
+        SDL_free(l->files[i].path);
+        SDL_free(l->files[i].text);
+    }
     for (int i=0; i<l->diagnostic_count; i++) {
         free_diagnostics(&l->diagnostics[i]);
         SDL_free(l->diagnostics[i].path);
@@ -408,6 +470,12 @@ static FileDiagnostics *diagnostics_for(Lsp *l, const char *path, bool create) {
     return f;
 }
 
+// The text the server last saw for a file ge has open, or NULL.
+static const Synced *synced(const Lsp *l, const char *path) {
+    for (int i=0; i<l->file_count; i++) if (same_path(l->files[i].path,path)) return &l->files[i];
+    return NULL;
+}
+
 static void take_diagnostics(Lsp *l, const cJSON *params) {
     const cJSON *uri=cJSON_GetObjectItemCaseSensitive(params,"uri");
     const cJSON *list=cJSON_GetObjectItemCaseSensitive(params,"diagnostics");
@@ -417,6 +485,7 @@ static void take_diagnostics(Lsp *l, const cJSON *params) {
     FileDiagnostics *f=diagnostics_for(l,path,true);
     if (!f) return;
     free_diagnostics(f);
+    const Synced *file=l->utf16 ? synced(l,path) : NULL;
     int n=cJSON_GetArraySize(list);
     if (!n || !(f->items=SDL_calloc((size_t)n,sizeof *f->items))) return;
     const cJSON *item;
@@ -426,6 +495,10 @@ static void take_diagnostics(Lsp *l, const cJSON *params) {
         const cJSON *message=cJSON_GetObjectItemCaseSensitive(item,"message");
         read_position(range,"start",&d->line,&d->col);
         read_position(range,"end",&d->end_line,&d->end_col);
+        if (file) {
+            d->col=convert_column(file->text,file->length,d->line,d->col,false);
+            d->end_col=convert_column(file->text,file->length,d->end_line,d->end_col,false);
+        }
         d->severity=number(item,"severity");
         if (!d->severity) d->severity=1;
         d->message=SDL_strdup(cJSON_IsString(message) ? message->valuestring : "");
@@ -464,6 +537,15 @@ static void take_definition(Lsp *l, const cJSON *result) {
     SDL_free(l->found_path);
     if (!(l->found_path=SDL_strdup(shown))) return;
     read_position(range,"start",&l->found_line,&l->found_col);
+    if (l->utf16) {
+        // The definition may be in a file ge does not have open, so read it from disk then.
+        const Synced *file=synced(l,path);
+        size_t length=0;
+        char *disk=file ? NULL : SDL_LoadFile(path,&length);
+        if (file) l->found_col=convert_column(file->text,file->length,l->found_line,l->found_col,false);
+        else if (disk) l->found_col=convert_column(disk,length,l->found_line,l->found_col,false);
+        SDL_free(disk);
+    }
     l->found=true;
 }
 
@@ -556,6 +638,12 @@ bool lsp_poll(Lsp *l) {
         } else if (cJSON_IsNumber(id)) {
             const cJSON *result=cJSON_GetObjectItemCaseSensitive(json,"result");
             if (id->valueint==l->init_id) {
+                // The server says how it counts columns: positionEncoding is the standard answer,
+                // offsetEncoding is clangd's older one. Without either it counts UTF-16 units.
+                const cJSON *caps=cJSON_GetObjectItemCaseSensitive(result,"capabilities");
+                const cJSON *encoding=cJSON_GetObjectItemCaseSensitive(caps,"positionEncoding");
+                if (!cJSON_IsString(encoding)) encoding=cJSON_GetObjectItemCaseSensitive(result,"offsetEncoding");
+                l->utf16=!cJSON_IsString(encoding) || SDL_strcasecmp(encoding->valuestring,"utf-8")!=0;
                 l->ready=true;
                 call(l,0,"initialized",NULL);
             } else if (id->valueint==l->definition_id) {
@@ -575,6 +663,18 @@ bool lsp_poll(Lsp *l) {
 }
 
 // Open files ----------------------------------------------------------------------------------
+
+// Keep a copy of what was sent, for converting columns, when the server needs that.
+static void remember_text(Lsp *l, Synced *f, const Document *d) {
+    if (!l->utf16) return;
+    char *copy=SDL_malloc(d->length+1);
+    if (!copy) return;
+    memcpy(copy,d->bytes ? d->bytes : "",d->length);
+    copy[d->length]=0;
+    SDL_free(f->text);
+    f->text=copy;
+    f->length=d->length;
+}
 
 void lsp_sync(Lsp *l, const char *path, const char *language, const Document *d, bool now) {
     if (!l->ready || *l->failure) return;
@@ -603,6 +703,7 @@ void lsp_sync(Lsp *l, const char *path, const char *language, const Document *d,
         cJSON_AddStringToObject(doc,"text",d->bytes ? d->bytes : "");
         cJSON_AddItemToObject(params,"textDocument",doc);
         call(l,0,"textDocument/didOpen",params);
+        remember_text(l,f,d);
     } else if (f->changes!=d->changes) {
         // Wait for a pause in typing, unless the answer is needed now.
         Uint64 tick=SDL_GetTicks();
@@ -619,6 +720,7 @@ void lsp_sync(Lsp *l, const char *path, const char *language, const Document *d,
             cJSON *changes=cJSON_AddArrayToObject(params,"contentChanges");
             cJSON_AddItemToArray(changes,change);
             call(l,0,"textDocument/didChange",params);
+            remember_text(l,f,d);
         }
     }
     f->seen=true;
@@ -641,6 +743,7 @@ void lsp_forget_unseen(Lsp *l) {
         FileDiagnostics *gone=diagnostics_for(l,f->path,false);
         if (gone) free_diagnostics(gone);
         SDL_free(f->path);
+        SDL_free(f->text);
     }
     l->file_count=kept;
 }
@@ -656,6 +759,8 @@ static int ask_at(Lsp *l, const char *method, const char *path, int line, int co
     if (!l->ready || *l->failure) return 0;
     char full[1024];
     absolute(l,path,full,sizeof full);
+    const Synced *file=l->utf16 ? synced(l,full) : NULL;
+    if (file) col=convert_column(file->text,file->length,line,col,true);
     cJSON *params=cJSON_CreateObject();
     cJSON_AddItemToObject(params,"textDocument",document(full));
     cJSON *position=cJSON_AddObjectToObject(params,"position");

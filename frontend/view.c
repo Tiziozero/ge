@@ -46,6 +46,10 @@ bool set_font(View *v,const char *path,int size) {
             if (defaults[i]) font=TTF_OpenFont(defaults[i],(float)size);
     }
     if (!font) return false;
+    if (!v->text && !(v->text=text_cache_create())) {
+        TTF_CloseFont(font);
+        return SDL_OutOfMemory();
+    }
     int cell,height;
     if (!TTF_FontIsFixedWidth(font) || !TTF_GetStringSize(font,"M",1,&cell,&height) || cell<1) {
         TTF_CloseFont(font);
@@ -63,6 +67,8 @@ bool set_font(View *v,const char *path,int size) {
         ui=TTF_OpenFont(ui_paths[i],(float)SDL_clamp(size-2,12,24));
     if (v->ui_font) TTF_CloseFont(v->ui_font);
     if (v->font) TTF_CloseFont(v->font);
+    // What was rendered in the old fonts is no use now.
+    text_cache_clear(v->text);
     v->ui_font=ui;
     v->font=font;
     v->size=size;
@@ -85,6 +91,45 @@ static unsigned mix(unsigned a, unsigned b, int weight) {
     return out;
 }
 
+// Shapes made of many small rectangles, such as rounded corners and fading lines, are collected
+// and drawn in one call, rather than one call for every rectangle.
+static struct { SDL_Vertex *vertices; int *indices; int count, capacity; } shapes;
+
+static void shape(float x, float y, float w, float h, SDL_FColor color) {
+    if (w<=0 || h<=0) return;
+    if (shapes.count==shapes.capacity) {
+        int capacity=shapes.capacity ? 2*shapes.capacity : 128;
+        SDL_Vertex *vertices=SDL_realloc(shapes.vertices,(size_t)capacity*4*sizeof *vertices);
+        if (vertices) shapes.vertices=vertices;
+        int *indices=SDL_realloc(shapes.indices,(size_t)capacity*6*sizeof *indices);
+        if (indices) shapes.indices=indices;
+        if (!vertices || !indices) return;
+        shapes.capacity=capacity;
+    }
+    SDL_Vertex *v=&shapes.vertices[4*shapes.count];
+    v[0]=(SDL_Vertex){{x,y},color,{0,0}};
+    v[1]=(SDL_Vertex){{x+w,y},color,{0,0}};
+    v[2]=(SDL_Vertex){{x+w,y+h},color,{0,0}};
+    v[3]=(SDL_Vertex){{x,y+h},color,{0,0}};
+    int *i=&shapes.indices[6*shapes.count], first=4*shapes.count;
+    i[0]=first; i[1]=first+1; i[2]=first+2;
+    i[3]=first; i[4]=first+2; i[5]=first+3;
+    shapes.count++;
+}
+
+static SDL_FColor shade(unsigned color, Uint8 alpha) {
+    SDL_Color c={color>>16, color>>8, color, alpha};
+    return (SDL_FColor){c.r/255.0f,c.g/255.0f,c.b/255.0f,c.a/255.0f};
+}
+
+static void draw_shapes(View *v) {
+    if (!shapes.count) return;
+    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(v->renderer,NULL,shapes.vertices,4*shapes.count,shapes.indices,6*shapes.count);
+    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_NONE);
+    shapes.count=0;
+}
+
 static void fill(View *v, Rect box, unsigned color) {
     if (box.w<=0 || box.h<=0) return;
     SDL_Color c = rgb(color);
@@ -99,25 +144,22 @@ static void rounded(View *v, Rect box, int radius, unsigned color) {
         fill(v,box,color);
         return;
     }
-    fill(v,(Rect){box.x,box.y+radius,box.w,box.h-2*radius},color);
+    SDL_FColor solid=shade(color,255);
+    shape(box.x,box.y+radius,box.w,box.h-2*radius,solid);
     // Blend the pixel at each end of a corner row, so curves look smooth.
-    SDL_Color c=rgb(color);
-    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_BLEND);
     for (int y=0;y<radius;y++) {
         float dy=radius-y-0.5f;
         float edge=radius-SDL_sqrtf(radius*radius-dy*dy);
         int whole=(int)edge+1;
+        SDL_FColor soft=shade(color,(Uint8)(255*(whole-edge)));
         int rows[]={box.y+y,box.y+box.h-y-1};
         for (int i=0;i<2;i++) {
-            SDL_FRect middle={box.x+whole,rows[i],box.w-2*whole,1};
-            SDL_FRect ends[]={{box.x+whole-1,rows[i],1,1},{box.x+box.w-whole,rows[i],1,1}};
-            SDL_SetRenderDrawColor(v->renderer,c.r,c.g,c.b,255);
-            SDL_RenderFillRect(v->renderer,&middle);
-            SDL_SetRenderDrawColor(v->renderer,c.r,c.g,c.b,(Uint8)(255*(whole-edge)));
-            SDL_RenderFillRects(v->renderer,ends,2);
+            shape(box.x+whole,rows[i],box.w-2*whole,1,solid);
+            shape(box.x+whole-1,rows[i],1,1,soft);
+            shape(box.x+box.w-whole,rows[i],1,1,soft);
         }
     }
-    SDL_SetRenderDrawBlendMode(v->renderer,SDL_BLENDMODE_NONE);
+    draw_shapes(v);
 }
 
 // The whole interface is the base color with a little purple mixed in.
@@ -131,17 +173,19 @@ static void soft_line(View *v, Rect line) {
     int length=tall ? line.h : line.w, fade=SDL_min(length/3,90);
     if (length<=0) return;
     for (int i=0;i<fade;i++) {
-        unsigned color=veil(v,11*i/fade);
+        SDL_FColor color=shade(veil(v,11*i/fade),255);
         if (tall) {
-            fill(v,(Rect){line.x,line.y+i,1,1},color);
-            fill(v,(Rect){line.x,line.y+length-1-i,1,1},color);
+            shape(line.x,line.y+i,1,1,color);
+            shape(line.x,line.y+length-1-i,1,1,color);
         } else {
-            fill(v,(Rect){line.x+i,line.y,1,1},color);
-            fill(v,(Rect){line.x+length-1-i,line.y,1,1},color);
+            shape(line.x+i,line.y,1,1,color);
+            shape(line.x+length-1-i,line.y,1,1,color);
         }
     }
-    if (tall) fill(v,(Rect){line.x,line.y+fade,1,length-2*fade},veil(v,11));
-    else fill(v,(Rect){line.x+fade,line.y,length-2*fade,1},veil(v,11));
+    SDL_FColor middle=shade(veil(v,11),255);
+    if (tall) shape(line.x,line.y+fade,1,length-2*fade,middle);
+    else shape(line.x+fade,line.y,length-2*fade,1,middle);
+    draw_shapes(v);
 }
 
 static void card(View *v, Rect box, unsigned background, unsigned border) {
@@ -156,15 +200,11 @@ static void clip_to(View *v, Rect box) {
     SDL_SetRenderClipRect(v->renderer,&clip);
 }
 
+// Text comes from the cache: the monospaced font a glyph at a time, other fonts a string at a time.
 static void text_at(View *v, TTF_Font *font, int x, int y, const char *text, size_t n, unsigned color) {
     if (!n) return;
-    SDL_Surface *s = TTF_RenderText_Blended(font,text,n,rgb(color));
-    if (!s) return;
-    SDL_Texture *texture = SDL_CreateTextureFromSurface(v->renderer,s);
-    SDL_FRect dst = {x,y,s->w,s->h};
-    if (texture) SDL_RenderTexture(v->renderer,texture,NULL,&dst);
-    SDL_DestroyTexture(texture);
-    SDL_DestroySurface(s);
+    if (font==v->font) text_cache_glyphs(v->text,v->renderer,font,x,y,text,n,rgb(color));
+    else text_cache_string(v->text,v->renderer,font,x,y,text,n,-1,rgb(color));
 }
 
 static void label(View *v, int x, int y, const char *text, size_t n, unsigned color) {
@@ -352,7 +392,7 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
         size_t n=at-start;
         const Word *w=lx->keys->words+s->first;
         for (int i=0;i<s->count;i++,w++) {
-            if (strlen(w->text)!=n || memcmp(w->text,b+start,n)) continue;
+            if (w->text[0]!=b[start] || strlen(w->text)!=n || memcmp(w->text,b+start,n)) continue;
             static const ThemeRole roles[]={THEME_IRIS,THEME_IRIS,THEME_ROSE,THEME_FOAM,THEME_IRIS};
             lx->declare=w->kind==WORD_DECLARE;
             return roles[w->kind];
@@ -370,20 +410,91 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
     return strchr("+-*/%=<>!&|^?:~",ch) ? THEME_LOVE : THEME_TEXT;
 }
 
-// Bring the state up to the given line start, such as the first line on screen.
-static void lex_until(Lexer *lx, const Document *d, size_t to) {
-    size_t at=0;
-    while (at<to) {
-        size_t end=line_end(d,at);
-        while (at<end) lex(lx,d->bytes,&at,end);
-        if (end>=d->length) break;
-        at=next_char(d,end);
+// Comments and strings can run on from far above the screen, so the highlighting state at the
+// first line shown depends on the whole file before it. Panes keep that state, and the line
+// number, at every CHECKPOINT_LINES-th line they have passed, so drawing starts from the nearest
+// one instead of the top of the file. An edit drops the checkpoints after the first byte it touched.
+enum { CHECKPOINT_LINES=64 };
+typedef struct { size_t offset; int line; Lexer lexer; } Checkpoint;
+struct Highlight {
+    const Syntax *syntax;  /* the rules the checkpoints were made with */
+    unsigned serial;       /* and which loading of init.lua they came from */
+    Checkpoint *points;    /* in order down the file */
+    int count, capacity;
+};
+
+void forget_highlight(Panel *p) {
+    if (!p->highlight) return;
+    SDL_free(p->highlight->points);
+    SDL_free(p->highlight);
+    p->highlight=NULL;
+}
+
+static void add_checkpoint(Highlight *h, size_t offset, int line, const Lexer *lx) {
+    if (h->count==h->capacity) {
+        int capacity=h->capacity ? 2*h->capacity : 64;
+        Checkpoint *grown=SDL_realloc(h->points,(size_t)capacity*sizeof *grown);
+        if (!grown) return;
+        h->points=grown;
+        h->capacity=capacity;
     }
+    h->points[h->count++]=(Checkpoint){offset,line,*lx};
+}
+
+// Bring the lexer up to the line starting at to, such as the first line on screen,
+// and return that line's 0-based number.
+static int catch_up(View *v, Panel *panel, Lexer *lx, size_t to) {
+    Document *d=&panel->editor.doc;
+    Highlight *h=panel->highlight;
+    if (!h) h=panel->highlight=SDL_calloc(1,sizeof *h);
+    size_t at=0;
+    int line=0;
+    if (h) {
+        if (h->syntax!=lx->syntax || h->serial!=v->config_serial) {
+            h->count=0;
+            h->syntax=lx->syntax;
+            h->serial=v->config_serial;
+        }
+        // A checkpoint stays true while every byte before it does.
+        while (h->count && h->points[h->count-1].offset>d->edited_from) h->count--;
+        d->edited_from=SIZE_MAX;
+        int low=0, high=h->count;
+        while (low<high) {
+            int middle=(low+high)/2;
+            if (h->points[middle].offset<=to) low=middle+1;
+            else high=middle;
+        }
+        if (low) {
+            const Checkpoint *from=&h->points[low-1];
+            at=from->offset;
+            line=from->line;
+            *lx=from->lexer;
+        }
+    }
+    while (at<to) {
+        if (lx->syntax) {
+            size_t end=line_end(d,at);
+            while (at<end) lex(lx,d->bytes,&at,end);
+            if (end>=d->length) break;
+            at=next_char(d,end);
+        } else {
+            // Without highlighting only the lines are counted, which memchr does fastest.
+            const char *newline=memchr(d->bytes+at,'\n',d->length-at);
+            if (!newline) break;
+            at=(size_t)(newline-d->bytes)+1;
+        }
+        line++;
+        if (h && line%CHECKPOINT_LINES==0 && (!h->count || h->points[h->count-1].offset<at))
+            add_checkpoint(h,at,line,lx);
+    }
+    return line;
 }
 
 // A wavy line under part of a row: short dashes that step up and down.
 static void squiggle(View *v, int x, int y, int width, unsigned color) {
-    for (int i=0; i<width; i+=2) fill(v,(Rect){x+i,y+(i/2)%2,SDL_min(2,width-i),1},color);
+    SDL_FColor ink=shade(color,255);
+    for (int i=0; i<width; i+=2) shape(x+i,y+(i/2)%2,SDL_min(2,width-i),1,ink);
+    draw_shapes(v);
 }
 
 // Underline what a language server found on one line: errors in red, warnings in gold.
@@ -432,11 +543,8 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
     size_t col = column(d,p->cursor);
     size_t line = line_start(d,p->cursor);
     size_t start = p->top;
-    if (highlight) lex_until(&lx,d,start);
-    // Language servers count lines from 0.
-    int number=0;
-    if (panel->diagnostics && panel->diagnostics->count)
-        for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) number++;
+    // Lines are counted from 0, as language servers do.
+    int number=catch_up(v,panel,&lx,start);
     for (int row=0; row<drawn; row++, number++) {
         int y=content.y+row*v->height;
         int x=content.x;
@@ -455,6 +563,7 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
             int caret=x+(int)(col-p->left)*v->cell;
             v->caret_x=caret;
             v->caret_y=y;
+            v->caret_line=number;
             // A thin bar while typing; a full block otherwise, with its character redrawn on top.
             if (v->modal.mode==INSERT) fill(v,(Rect){caret,y,2,v->height-4},tint(v,THEME_FOAM));
             else fill(v,(Rect){caret,y-2,v->cell,v->height},tint(v,THEME_ROSE));
@@ -462,9 +571,11 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
         size_t i=at_column(d,start,p->left);
         size_t c=column(d,i), token_end=start;
         ThemeRole role=THEME_TEXT;
+        // The row's text goes to the screen in one call once it is all laid out.
+        text_cache_batch(v->text);
         while (i<end && c<p->left+cols) {
             if (d->bytes[i]=='\t') {
-                c+=4-c%4;
+                c=tab_stop(c);
                 i++;
                 continue;
             }
@@ -479,6 +590,7 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
             if (!highlight || i-run>1 || d->bytes[run]!=' ')
                 label(v,x+(int)(first-p->left)*v->cell,y,d->bytes+run,i-run,tint(v,role));
         }
+        text_cache_flush(v->text,v->renderer);
         // Cover the character's first drawing, then draw it again in the background color.
         if (active && start==line && v->modal.mode!=INSERT && p->cursor<end &&
             d->bytes[p->cursor]!='\t' && col>=p->left && col<p->left+cols) {
@@ -604,12 +716,12 @@ static void draw_search(View *v, int w, int h) {
         if (*s->query && !s->found) SDL_strlcpy(status,"No match",sizeof status);
     } else if (s->failed) SDL_strlcpy(status,"Scan failed",sizeof status);
     else if (s->mode==GREP_FILES && strlen(s->query)<2) SDL_strlcpy(status,"Type 2 letters",sizeof status);
-    else if (!SDL_GetAtomicInt(&s->listed)) SDL_strlcpy(status,"Listing files...",sizeof status);
+    else if (s->mode!=COMMAND_PALETTE && !SDL_GetAtomicInt(&s->listed)) SDL_strlcpy(status,"Listing files...",sizeof status);
     else if (s->thread && !SDL_GetAtomicInt(&s->done)) SDL_strlcpy(status,"Searching...",sizeof status);
     else if (total) SDL_snprintf(status,sizeof status,"%d / %d%s",s->selected+1,total,
                                   total==RESULT_LIMIT ? "+" : "");
-    else if (*s->query || s->mode==FIND_FILE) SDL_strlcpy(status,"No results",sizeof status);
-    const char *prefix=s->mode==FIND_TEXT ? (s->reverse ? "Find up" : "Find") : s->mode==FIND_FILE ? "Files" : "Grep";
+    else if (*s->query || s->mode==FIND_FILE || s->mode==COMMAND_PALETTE) SDL_strlcpy(status,"No results",sizeof status);
+    const char *prefix=s->mode==FIND_TEXT ? (s->reverse ? "Find up" : "Find") : s->mode==COMMAND_PALETTE ? "Commands" : s->mode==FIND_FILE ? "Files" : "Grep";
     size_t end=strlen(s->query);
     Rect box=query_card(v,w,rows,row_height,prefix,s->query,SDL_min(s->cursor,end),SDL_min(s->anchor,end),status);
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
@@ -631,7 +743,8 @@ static void draw_search(View *v, int w, int h) {
         clip_to(v,(Rect){header.x,result.y,header.w,result.h});
         int y=result.y+(result.h-TTF_GetFontHeight(font))/2;
         int x=marked_text(v,font,header.x,y,name,length-at,marked+at,text,rose);
-        if (row->line) {
+        if (s->mode==COMMAND_PALETTE) ui_label(v,x+PAD,result,row->excerpt,subtle);
+        else if (row->line) {
             char number[16];
             SDL_snprintf(number,sizeof number,":%d",row->line);
             text_at(v,font,x,y,number,strlen(number),text);
@@ -642,6 +755,63 @@ static void draw_search(View *v, int w, int h) {
         }
         if (at) marked_text(v,font,x+PAD,y,row->path,at,marked,subtle,rose);
         // Clear the clip so the next row's highlight is not cut off.
+        SDL_SetRenderClipRect(v->renderer,NULL);
+    }
+}
+
+int popup_rows(View *v) {
+    int w,h;
+    if (!SDL_GetCurrentRenderOutputSize(v->renderer,&w,&h)) return 10;
+    return SDL_clamp((h-2*v->bar-4*MARGIN)/(v->height+8),1,12);
+}
+
+// A popup list: the same card as search, with a title in place of the text field.
+static void draw_popup(View *v, int w, int h) {
+    (void)h;
+    Popup *p=&v->popup;
+    int row_height=v->height+8, capacity=popup_rows(v);
+    int rows=p->count ? SDL_min(p->count,capacity) : 1;
+    // Scroll only as far as needed to keep the selection on show.
+    if (p->selected<p->top) p->top=p->selected;
+    if (p->selected>=p->top+rows) p->top=p->selected-rows+1;
+    p->top=SDL_clamp(p->top,0,SDL_max(0,p->count-rows));
+    TTF_Font *font=ui_font(v);
+    int width=SDL_min(w-4*MARGIN,680);
+    Rect box={(w-width)/2,v->bar+2*MARGIN,width,v->bar+rows*row_height+MARGIN};
+    Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
+    card(v,box,veil(v,9),border_color(v));
+    unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
+    char status[32]="";
+    if (p->count>1) SDL_snprintf(status,sizeof status,"%d / %d",p->selected+1,p->count);
+    int status_x=header.x+header.w-text_width(font,status);
+    clip_to(v,(Rect){header.x,header.y,SDL_max(0,status_x-header.x-PAD),header.h});
+    ui_label(v,header.x,header,p->title,rose);
+    SDL_SetRenderClipRect(v->renderer,NULL);
+    ui_label(v,status_x,header,status,subtle);
+    fill(v,(Rect){header.x,header.y+header.h,header.w,1},border_color(v));
+    Rect result={box.x+6,header.y+header.h+4,box.w-12,row_height};
+    if (!p->count) {
+        ui_label(v,header.x,result,p->empty,subtle);
+        return;
+    }
+    // Numbers line up in a column as wide as the largest one.
+    char widest[16];
+    SDL_snprintf(widest,sizeof widest,"%d",p->count);
+    int number_width=p->numbered ? text_width(font,widest)+PAD : 0;
+    for (int i=p->top; i<p->top+rows; i++, result.y+=row_height) {
+        const PopupRow *row=&p->rows[i];
+        if (i==p->selected) rounded(v,result,6,veil(v,20));
+        clip_to(v,(Rect){header.x,result.y,header.w,result.h});
+        int x=header.x;
+        if (p->numbered) {
+            char number[16];
+            SDL_snprintf(number,sizeof number,"%d",i+1);
+            // The first nine have keys of their own, so their numbers stand out.
+            ui_label(v,x+number_width-PAD-text_width(font,number),result,number,i<9 ? rose : subtle);
+            x+=number_width;
+        }
+        ui_label(v,x,result,row->text,text);
+        if (row->detail) ui_label(v,x+text_width(font,row->text)+PAD,result,row->detail,subtle);
         SDL_SetRenderClipRect(v->renderer,NULL);
     }
 }
@@ -681,6 +851,40 @@ static void draw_hover(View *v, int w, int h) {
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
+// The words Ctrl+x offers, in a card just below the word being typed, or above it when there is
+// no room below. The part already typed shows in the accent color.
+static void draw_completion(View *v, int w, int h) {
+    enum { MOST_ROWS=8, MOST_COLUMNS=48 };
+    Completion *c=&v->completion;
+    const Page *page=&v->workspace->pages[v->workspace->active];
+    const Panel *panel=&page->panels[page->layout.focus];
+    if (panel->kind!=PANEL_EDITOR || panel->id!=c->panel || v->modal.mode!=INSERT || v->caret_line<0) return;
+    const Document *d=&panel->editor.doc;
+    size_t cursor=panel->editor.caret.cursor, typed=cursor-c->start;
+    int typed_columns=0;
+    for (size_t i=c->start;i<cursor;i++) if ((d->bytes[i]&0xc0)!=0x80) typed_columns++;
+    int rows=SDL_min(c->count,MOST_ROWS);
+    // Scroll only as far as needed to keep the selection on show.
+    if (c->selected<c->top) c->top=c->selected;
+    if (c->selected>=c->top+rows) c->top=c->selected-rows+1;
+    int widest=0;
+    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v->font,c->words[i]));
+    int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD,w-2*MARGIN);
+    Rect box={SDL_clamp(v->caret_x-typed_columns*v->cell-PAD,MARGIN,SDL_max(MARGIN,w-MARGIN-width)),
+              v->caret_y+v->height+2,width,rows*v->height+PAD};
+    if (box.y+box.h>h-v->bar-MARGIN) box.y=v->caret_y-box.h-4;
+    card(v,box,veil(v,9),border_color(v));
+    clip_to(v,inset(box,4));
+    for (int i=c->top;i<c->top+rows;i++) {
+        int y=box.y+PAD/2+(i-c->top)*v->height, x=box.x+PAD;
+        if (i==c->selected) rounded(v,(Rect){box.x+4,y-2,box.w-8,v->height},6,veil(v,20));
+        const char *word=c->words[i];
+        label(v,x,y,word,typed,tint(v,THEME_ROSE));
+        label(v,x+span_width(v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
+    }
+    SDL_SetRenderClipRect(v->renderer,NULL);
+}
+
 // The explorer filter shares the search box, narrowing the explorer behind it as you type.
 static void draw_filter(View *v, int w, const Explorer *x) {
     char status[64];
@@ -715,6 +919,8 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
         int first=0;
         unsigned color=tint(v,THEME_TEXT);
         size_t used=0;
+        // Backgrounds go down cell by cell; the row's text follows in one call on top of them.
+        text_cache_batch(v->text);
         for (int c=0;c<=cols;c++) {
             VTermScreenCell cell={0};
             if (c<cols) terminal_cell(t,line,c,&cell);
@@ -746,6 +952,7 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
             for (int j=0;j<VTERM_MAX_CHARS_PER_CELL && cell.chars[j];j++)
                 used=(size_t)(SDL_UCS4ToUTF8(cell.chars[j],run+used)-run);
         }
+        text_cache_flush(v->text,v->renderer);
     }
     if (!t->pty) {
         fill(v,(Rect){content.x,content.y,content.w,v->height},tint(v,THEME_BASE));
@@ -1040,7 +1247,9 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     if (panel->kind==PANEL_EDITOR) {
         const Document *d=&panel->editor.doc;
         size_t line=1, cursor=panel->editor.caret.cursor;
-        for (const char *p=d->bytes;(p=memchr(p,'\n',(size_t)(d->bytes+cursor-p)));p++) line++;
+        // The pane has just been drawn and counted its lines; count here only if it was not.
+        if (v->caret_line>=0) line+=(size_t)v->caret_line;
+        else for (const char *p=d->bytes;(p=memchr(p,'\n',(size_t)(d->bytes+cursor-p)));p++) line++;
         SDL_snprintf(info,sizeof info,"%u:%u",(unsigned)line,(unsigned)column(d,cursor)+1);
         // The most serious problem on the cursor's line, for its message.
         const FileDiagnostics *f=panel->diagnostics;
@@ -1127,13 +1336,7 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
 
 static void wrapped_text(View *v,int x,int y,int width,const char *text,unsigned color) {
     if (!*text) return;
-    SDL_Surface *s=TTF_RenderText_Blended_Wrapped(ui_font(v),text,0,rgb(color),width);
-    if (!s) return;
-    SDL_Texture *texture=SDL_CreateTextureFromSurface(v->renderer,s);
-    SDL_FRect dst={x,y,s->w,s->h};
-    if (texture) SDL_RenderTexture(v->renderer,texture,NULL,&dst);
-    SDL_DestroyTexture(texture);
-    SDL_DestroySurface(s);
+    text_cache_string(v->text,v->renderer,ui_font(v),x,y,text,strlen(text),width,rgb(color));
 }
 
 static void draw_notice(View *v,int w,int h) {
@@ -1207,6 +1410,7 @@ void draw(View *v) {
     Workspace *ws=v->workspace;
     Page *current=&ws->pages[ws->active];
     Tab *t=&current->layout;
+    v->caret_line=-1;
     layout(t,(Rect){0,v->bar,w,SDL_max(1,h-2*v->bar)});
     fill(v,(Rect){0,0,w,h},tint(v,THEME_BASE));
     backdrop_draw(&v->backdrop,v->renderer,w,h);
@@ -1242,7 +1446,8 @@ void draw(View *v) {
         static const char *captions[]={
             [ENTRY_FILE_IDLE]="",[ENTRY_FILE_CREATE]="New file",[ENTRY_FOLDER_CREATE]="New folder",
             [ENTRY_FILE_RENAME]="Rename to",[ENTRY_FILE_DELETE]="",[ENTRY_FILTER]="Filter",
-            [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder"
+            [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder",
+            [ENTRY_BOOKMARK_ADD]="Bookmark",[ENTRY_BOOKMARK_EDIT]="Change bookmark to", [ENTRY_LUA]="Lua"
         };
         const char *caption=captions[v->file_action];
         Rect row={PAD,h-v->bar,w-2*PAD,v->bar};
@@ -1264,11 +1469,14 @@ void draw(View *v) {
     } else draw_status(v,&current->panels[t->focus],w,h);
     if (v->shell.editing || v->shell.visible) prompt(v,w,h);
     if (v->hover) draw_hover(v,w,h);
+    if (v->completion.panel) draw_completion(v,w,h);
     if (v->search.mode) draw_search(v,w,h);
+    if (v->popup.kind) draw_popup(v,w,h);
     if (v->file_action==ENTRY_FILTER) draw_filter(v,w,&current->panels[t->focus].explorer);
     if (v->dialog.count) draw_dialog(v,w,h);
     else if (*v->notice) draw_notice(v,w,h);
     SDL_RenderPresent(v->renderer);
+    text_cache_frame(v->text);
 }
 
 void pointer(View *v, float x, float y, bool press) {

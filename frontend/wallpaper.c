@@ -67,8 +67,8 @@ static void shuffle(Backdrop *b) {
 void backdrop_clear(Backdrop *b) {
     for (int i=0;i<b->count;i++) SDL_free(b->files[i]);
     SDL_free(b->files);
-    SDL_DestroyTexture(b->now);
-    SDL_DestroyTexture(b->before);
+    if (b->now) SDL_DestroyTexture(b->now);
+    if (b->before) SDL_DestroyTexture(b->before);
     *b=(Backdrop){0};
 }
 
@@ -94,9 +94,7 @@ static bool show(Backdrop *b, SDL_Renderer *renderer, int index) {
 }
 
 // Reloads only when the settings change, so F5 keeps the slideshow where it is.
-bool backdrop_set(Backdrop *b, SDL_Renderer *renderer, const Wallpaper *settings) {
-    if ((b->now || !*settings->path) && same(&b->settings,settings)) return true;
-    backdrop_clear(b);
+static bool load_backdrop(Backdrop *b, SDL_Renderer *renderer, const Wallpaper *settings) {
     b->settings=*settings;
     if (!*settings->path) return true;
     const char *path=settings->path;
@@ -118,10 +116,19 @@ bool backdrop_set(Backdrop *b, SDL_Renderer *renderer, const Wallpaper *settings
     } else if ((b->files=SDL_malloc(sizeof *b->files)) && (b->files[0]=SDL_strdup(path))) b->count=1;
     SDL_free(full);
     if (ok) ok=show(b,renderer,0);
-    SDL_DestroyTexture(b->before);
-    b->before=NULL;
-    b->settings=*settings;
     return ok;
+}
+
+bool backdrop_set(Backdrop *b, SDL_Renderer *renderer, const Wallpaper *settings) {
+    if ((b->now || !*settings->path) && same(&b->settings,settings)) return true;
+    Backdrop next={0};
+    if (!load_backdrop(&next,renderer,settings)) {
+        backdrop_clear(&next);
+        return false;
+    }
+    backdrop_clear(b);
+    *b=next;
+    return true;
 }
 
 static float progress(const Backdrop *b) {

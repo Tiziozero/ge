@@ -5,6 +5,7 @@
 
 enum { RESULT_LIMIT=1000 };
 typedef struct {
+    int binding; /* command palette result: index in the active keymap */
     char *path;
     size_t offset;
     int line;
@@ -14,6 +15,9 @@ typedef struct {
 
 typedef struct {
     Command mode;
+    const Keymap *palette_map;
+    Scope palette_scope;
+    Mode palette_mode;
     char query[256];
     size_t cursor, anchor; /* where typing goes in query */
     Pane origin;

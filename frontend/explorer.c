@@ -120,7 +120,7 @@ static wchar_t *wide_path(const char *path) {
 #endif
 
 // Relative directories need a full path, otherwise "parent" has nowhere to go.
-static char *absolute_path(const char *path) {
+char *absolute_path(const char *path) {
     char *full=NULL;
 #ifdef _WIN32
     wchar_t *wide=wide_path(path);
@@ -412,6 +412,31 @@ bool change_entry(FileAction action,const char *oldpath,const char *path) {
     if (result<0) return posix_error();
 #endif
     return true;
+}
+
+// Write through a temporary file renamed over the old one, so a failure never leaves half a file.
+// On Linux and macOS the new file keeps the old one's permissions.
+bool write_file(const char *path,const void *bytes,size_t length) {
+    char *temp=NULL;
+    if (SDL_asprintf(&temp,"%s.ge-%llu.tmp",path,(unsigned long long)SDL_GetTicksNS())<0)
+        return SDL_SetError("Out of memory.");
+    bool written=SDL_SaveFile(temp,bytes,length);
+#ifndef _WIN32
+    struct stat info;
+    if (written && stat(path,&info)==0 && chmod(temp,info.st_mode & 0777)!=0) {
+        SDL_SetError("%s",strerror(errno));
+        written=false;
+    }
+#endif
+    bool ok=written && SDL_RenamePath(temp,path);
+    if (!ok) {
+        char why[256];
+        SDL_strlcpy(why,SDL_GetError(),sizeof why);
+        SDL_RemovePath(temp);
+        SDL_SetError("%s",why);
+    }
+    SDL_free(temp);
+    return ok;
 }
 
 const char *base_name(const char *path) {

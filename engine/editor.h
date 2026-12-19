@@ -7,6 +7,7 @@ typedef struct {
     size_t length, capacity;
     bool dirty, crlf;
     unsigned long changes; /* counts edits, so a language server knows when to look again */
+    size_t edited_from;    /* the first byte any edit touched since the view last caught up; SIZE_MAX for none */
 } Document;
 
 typedef struct {
@@ -48,6 +49,11 @@ size_t line_start(const Document *d, size_t pos);
 size_t line_end(const Document *d, size_t pos);
 size_t column(const Document *d, size_t pos);
 size_t at_column(const Document *d, size_t start, size_t col);
+// How many columns a tab character spans (the tab_width setting), and the column after a tab at col.
+void set_tab_width(int width);
+size_t tab_stop(size_t col);
+// The 0-based line that pos sits on.
+int line_of(const Document *d, size_t pos);
 bool insert(Editor *e, const char *text);
 void action(Editor *e, Action key);
 bool split(Tab *tab, bool stacked);

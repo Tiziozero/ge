@@ -5,6 +5,9 @@
 #include "search.h"
 #include "lsp.h"
 #include "wallpaper.h"
+#include "popup.h"
+#include "textcache.h"
+#include "complete.h"
 #include "../engine/modal.h"
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -15,10 +18,13 @@ typedef struct {
     float scale, pan_x, pan_y; /* zero scale fits the available pane */
 } ImageView;
 
+typedef struct Highlight Highlight;
 typedef struct {
     PanelKind kind;
+    unsigned id;      /* never reused, so work that finishes later can tell if its pane is still there */
     char *path;
     const FileDiagnostics *diagnostics; /* from a language server, refreshed every frame */
+    Highlight *highlight; /* where highlighting and line numbers stood at points down the file */
     Editor editor;
     union { Explorer explorer; Terminal *terminal; ImageView image; };
 } Panel;
@@ -48,19 +54,26 @@ typedef struct {
     char entry_name[1024];
     size_t entry_cursor, entry_anchor; /* text between them is selected */
     Dialog dialog;
+    Popup popup;
     char notice[1024];
     char recording; /* the macro being recorded, or zero */
     char hint[128]; /* a quiet confirmation in the status bar */
     char *hover;    /* a language server's note on the name under the cursor, until the next key */
+    Completion completion; /* words offered while typing, after Ctrl+x */
     int caret_x, caret_y; /* where the focused file's cursor was last drawn */
+    int caret_line;       /* its 0-based line, or -1 when this frame did not draw it */
     FileList clip;  /* files waiting to be pasted inside ge */
     Backdrop backdrop;
     const Keymap *keys; /* settings from init.lua, including syntax rules */
+    unsigned config_serial; /* changes each time init.lua is loaded, so work kept from its rules is redone */
+    TextCache *text;    /* text already rendered, for drawing again */
 } View;
 
 bool set_font(View *view,const char *path,int size);
 int visible_rows(View *v, Rect box);
 int explorer_rows(View *v, Rect box);
+// How many rows of the popup fit on screen at once.
+int popup_rows(View *v);
 void draw(View *view);
 void zoom_image(View *v, ImageView *image, Rect box, Command cmd);
 int tab_at(const View *view, float x, float y);
@@ -68,3 +81,5 @@ int entry_at(const View *view, float x, float y);
 void pointer(View *view, float x, float y, bool press);
 Mode pane_mode(const View *v, const Panel *p);
 const char *syntax_name(const Keymap *keys, const char *path);
+// Let go of what a pane kept for highlighting, as it closes.
+void forget_highlight(Panel *p);
