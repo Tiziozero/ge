@@ -46,12 +46,26 @@ ge.set("terminal_scrollback", 10000)
 
 -- Pick a theme: "black-pink", "rose-pine" or "classic".
 local theme = "black-pink"
+-- theme = "rose-pine"
 ge.set("theme", theme)
 ge.set("syntax", true)
 
 -- Highlighting rules, one file per language in lua/syntax beside ge.exe.
 require("syntax.c")
 require("syntax.gala")
+require("syntax.lua")
+require("syntax.python")
+require("syntax.javascript")
+require("syntax.typescript")
+require("syntax.html")
+require("syntax.css")
+require("syntax.odin")
+
+-- Language servers report errors and find definitions. ge starts one when a file it handles
+-- is open. clangd must be installed and on PATH; make writes compile_commands.json, which
+-- tells it how ge's files are built.
+ge.lsp { name = "clangd", command = { "clangd" }, languages = { "c" } }
+ge.lsp { name = "ols", command = { "ols-x86_64-pc-windows-msvc.exe" }, languages = { "odin" } }
 
 -- Background image. Give a folder instead of a file for a slideshow. Remove the -- to use it.
 -- Paths are relative to ge.exe unless they start from a drive, like "C:/Users/kleid/Pictures".
@@ -62,13 +76,13 @@ require("syntax.gala")
 --   shuffle:    true or false
 --   transition: "fade", "slide" or "none"
 --   duration:   seconds a transition takes
-ge.background("../wp", { fit = "contain", opacity = 0.10, tint = "#ffd6e0",
+ge.background("../_wp", { fit = "contain", opacity = 0.0, tint = "#ffd6e0",
      interval = 30, shuffle = true, transition = "fade", duration = 1 })
 
 -- Your own colors on top of rose-pine.
 if theme == "rose-pine" then
     -- ge.color("base", "#11001c")
-    ge.color("base", "#080008")
+    ge.color("base", "#020002")
     ge.color("surface", "#1f1d2e")
     ge.color("overlay", "#26233a")
     ge.color("muted", "#6e6a86")
@@ -264,16 +278,17 @@ map("file", "visual", "T", "till_back")
 
 -- Document navigation. Prefix either motion with a line number.
 map("file", "normal", "g,g", "first_line")
+map("file", "normal", "g,d", "definition") -- Ctrl+o comes back
 map("file", "normal", "G", "last_line")
 map("file", "visual", "g,g", "first_line")
 map("file", "visual", "G", "last_line")
 
--- More Vim keys. # goes to the first use of the word under the cursor; K greps for it.
+-- More Vim keys. # greps for the word under the cursor; K shows what it is (from the language server).
 map("file", "normal", "W", "big_word")
 map("file", "normal", "B", "big_back_word")
 map("file", "normal", "E", "big_word_end")
 map("file", "normal", "%", "match_pair")
-map("file", "normal", "#", "first_match")
+map("file", "normal", "#", "grep_word")
 map("file", "normal", "H", "screen_top")
 map("file", "normal", "L", "screen_bottom")
 map("file", "normal", "J", "join_lines")
@@ -281,11 +296,11 @@ map("file", "visual", "W", "big_word")
 map("file", "visual", "B", "big_back_word")
 map("file", "visual", "E", "big_word_end")
 map("file", "visual", "%", "match_pair")
-map("file", "visual", "#", "first_match")
+map("file", "visual", "#", "grep_word")
 map("file", "visual", "H", "screen_top")
 map("file", "visual", "L", "screen_bottom")
 map("file", "visual", "J", "join_lines")
-map("file", "normal", "K", "grep_word")
+map("file", "normal", "K", "hover")
 map("file", "normal", "R", "replace_mode")
 
 -- Go back to the previous position, and forward again.
@@ -336,6 +351,7 @@ map("explorer", both, "d", "delete_file")
 
 -- Explorer: select, copy, cut, paste and move.
 map("explorer", both, "v", "visual")
+map("explorer", both, "s", "mark")
 map("explorer", both, "Space", "mark")
 map("explorer", both, "Ctrl+a", "mark_all")
 map("explorer", both, "Shift+Up", "extend_up")
@@ -350,7 +366,7 @@ map("explorer", both, "Y", "copy_path")
 map("explorer", both, ":", "command")
 
 -- Explorer: view.
-map("explorer", both, "s", "sort")
+map("explorer", both, "S", "sort")
 map("explorer", both, ".", "toggle_hidden")
 
 -- Explorer: move around.
@@ -484,3 +500,11 @@ map("explorer", both, "n", "find_next")
 map("explorer", both, "N", "find_prev")
 map("explorer", both, "Alt+f", "filter")
 map("filename", "insert", "Tab", "tab")
+map("file", "normal", "Alt+j", "next_error")
+map("file", "normal", "Alt+k", "previous_error")
+
+
+map("terminal", both, "/", "find")
+map("terminal", both, "?", "search_back")
+map("terminal", both, "n", "find_next")
+map("terminal", both, "N", "find_prev")

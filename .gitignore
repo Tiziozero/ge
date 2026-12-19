@@ -2,3 +2,4 @@ build
 ge.exe
 ge
 .gala_build
+compile_commands.json

@@ -6,6 +6,7 @@ typedef struct {
     char *bytes;
     size_t length, capacity;
     bool dirty, crlf;
+    unsigned long changes; /* counts edits, so a language server knows when to look again */
 } Document;
 
 typedef struct {
@@ -70,3 +71,4 @@ int reveal_line(int top, int line, int rows, int margin, int max_top);
 int line_in_view(int line, int top, int rows, int margin, int max_top);
 void scroll_view(Editor *e, int lines, int rows, int margin);
 bool set_register(Editor *e, const char *text, bool linewise);
+size_t offset_at(const Document *d, int line, int col);

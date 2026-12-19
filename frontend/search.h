@@ -1,5 +1,6 @@
 #pragma once
 #include "../engine/modal.h"
+#include "terminal.h"
 #include <SDL3/SDL.h>
 
 enum { RESULT_LIMIT=1000 };
@@ -16,6 +17,10 @@ typedef struct {
     char query[256];
     size_t cursor, anchor; /* where typing goes in query */
     Pane origin;
+    // Searching a terminal (Find in its Normal mode): where its cursor and view started.
+    Terminal *terminal;
+    TermPos term_origin;
+    int term_scroll, margin;
     bool found, failed, reverse;
     int selected;
     SDL_Thread *thread;

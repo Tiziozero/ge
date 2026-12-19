@@ -383,6 +383,13 @@ void search_reset(Search *s) {
 
 void search_update(Search *s, Editor *e) {
     stop_scan(s);
+    if (s->mode==FIND_TEXT && s->terminal) {
+        // Each change searches again from where the cursor started.
+        s->terminal->cursor=s->term_origin;
+        s->terminal->scroll=s->term_scroll;
+        s->found=terminal_find(s->terminal,s->query,s->reverse,s->margin);
+        return;
+    }
     if (s->mode==FIND_TEXT) {
         e->caret=s->origin;
         s->found=find_match(e,s->query,s->reverse,!s->reverse);
@@ -422,7 +429,8 @@ void search_key(Search *s, Editor *e, const char *name, Command cmd) {
     }
     int step=cmd==MOVE_DOWN ? 1 : cmd==MOVE_UP ? -1 : 0;
     if (!step) return;
-    if (s->mode==FIND_TEXT) s->found=find_match(e,s->query,step<0,false);
+    if (s->mode==FIND_TEXT && s->terminal) s->found=terminal_find(s->terminal,s->query,step<0,s->margin);
+    else if (s->mode==FIND_TEXT) s->found=find_match(e,s->query,step<0,false);
     else {
         int total=SDL_GetAtomicInt(&s->count);
         if (total) s->selected=(s->selected+step+total)%total;

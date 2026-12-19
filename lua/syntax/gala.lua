@@ -4,8 +4,8 @@ ge.syntax {
     extensions = { "gala" },
 
     keyword = {
-        "struct", "union", "enum", "return", "if", "else", "while", "for", "otherwise",
-        "extern", "export", "forward", "break", "continue", "import", "alias",
+        "struct", "union", "tagged", "enum", "return", "if", "else", "while", "for", "otherwise",
+        "extern", "export", "forward", "break", "continue", "import", "alias", "from",
     },
     -- Like keywords, but the name that follows is a function being declared.
     declare = { "fn" },

@@ -27,7 +27,8 @@ static const char *names[] = {
     "create_file","create_folder","rename","delete_file","terminal_enter","pointer_select","pointer_move",
     "copy","put","cut_os","copy_path","move_to","mark","mark_all","extend_up","extend_down",
     "sort","toggle_hidden","pointer_toggle","pointer_range",
-    "jump_back","jump_forward","record_macro","play_macro","replay_macro","grep_word","search_back","repeat_change","next_tab","previous_tab","open_folder_window","fullscreen"
+    "jump_back","jump_forward","record_macro","play_macro","replay_macro","grep_word","search_back","repeat_change","next_tab","previous_tab","open_folder_window","fullscreen",
+    "definition","hover","next_error","previous_error","<function>"
 };
 
 _Static_assert(sizeof names/sizeof names[0]==COMMAND_COUNT,"every command needs a name");
@@ -42,10 +43,12 @@ static const Theme rose_pine = {{
     0xc4a7e7, 0x21202e, 0x403d52, 0x524f67
 }, true, true};
 
+// Pinks (love, rose, iris) and the pink-tinted line, selection and divider are deeper than they
+// once were, so the accents show; everything else stays as calm as before.
 static const Theme black_pink = {{
     0x000000, 0x0d0b0c, 0x1a1618, 0x6b6266, 0x8f8489,
-    0xd9d2d5, 0xd98a9e, 0xd6b899, 0xe0b4c0, 0x6f8a92, 0xa9b8c4,
-    0xd9a3b5, 0x120e10, 0x3a2a31, 0x2a2226
+    0xd9d2d5, 0xee7a9c, 0xd6b899, 0xf2a2c0, 0x6f8a92, 0xa9b8c4,
+    0xeb93b6, 0x170f13, 0x4a2638, 0x3a2430
 }, true, true};
 
 static const Theme classic = {{
@@ -54,7 +57,13 @@ static const Theme classic = {{
     0x8ed7bd, 0x20252e, 0x365574, 0x48505d
 }, false, false};
 
+// The settings functions fill in the Keymap while init.lua loads. Afterwards it is gone,
+// so calling them from a key's function is an error rather than a crash.
 static Keymap *config(lua_State *L) {
+    lua_getfield(L,LUA_REGISTRYINDEX,"ge_loaded");
+    bool loaded=lua_toboolean(L,-1);
+    lua_pop(L,1);
+    if (loaded) luaL_error(L,"settings and key maps only change while init.lua loads (reload it to change them)");
     return lua_touserdata(L,lua_upvalueindex(1));
 }
 
@@ -195,7 +204,38 @@ static void copy_field(lua_State *L,const char *key,char *out,size_t size) {
 }
 
 // ge.syntax{name=, extensions={}, keyword={}, builtin={}, constant={}, type={}, declare={},
-//           line_comment=, block_comment={open, close}, strings=, escape=, directive=}
+//           line_comment=, block_comment={open, close}, strings=, escape=, directive=,
+//           long_strings={{open, close}, ...}, word_chars=, markup=, properties=}
+// ge.lsp{name=, command={program, arguments...}, languages={syntax names}}
+static int set_lsp(lua_State *L) {
+    Keymap *map=config(L);
+    luaL_checktype(L,1,LUA_TTABLE);
+    if (map->server_count==MAX_SERVERS) return luaL_error(L,"too many language servers (maximum %d)",MAX_SERVERS);
+    LspServer server;
+    memset(&server,0,sizeof server);
+    lua_getfield(L,1,"name");
+    copy_field(L,"name",server.name,sizeof server.name);
+    lua_pop(L,1);
+    static const char *const lists[]={"command","languages"};
+    for (int list=0;list<2;list++) {
+        lua_getfield(L,1,lists[list]);
+        if (!lua_istable(L,-1)) return luaL_error(L,"lsp %s must be a list",lists[list]);
+        int limit=list ? 4 : 8, n=(int)lua_rawlen(L,-1);
+        if (!n || n>limit) return luaL_error(L,"lsp %s needs 1 to %d entries",lists[list],limit);
+        for (int i=1;i<=n;i++) {
+            lua_rawgeti(L,-1,i);
+            if (list) copy_field(L,"languages",server.languages[i-1],sizeof server.languages[0]);
+            else copy_field(L,"command",server.args[i-1],sizeof server.args[0]);
+            lua_pop(L,1);
+        }
+        if (list) server.language_count=n;
+        else server.arg_count=n;
+        lua_pop(L,1);
+    }
+    map->servers[map->server_count++]=server;
+    return 0;
+}
+
 static int set_syntax(lua_State *L) {
     static const char *const lists[]={"keyword","builtin","constant","type","declare",NULL};
     Keymap *map=config(L);
@@ -240,10 +280,28 @@ static int set_syntax(lua_State *L) {
             lua_rawgeti(L,-1,2);
             copy_field(L,key,s.block_close,sizeof s.block_close);
             lua_pop(L,1);
-        } else if (!strcmp(key,"name")) copy_field(L,key,s.name,sizeof s.name);
+        } else if (!strcmp(key,"long_strings")) {
+            if (!lua_istable(L,-1) || lua_rawlen(L,-1)>2) return luaL_error(L,"syntax long_strings must hold at most 2 {open, close} pairs");
+            for (lua_Integer i=1;i<=(lua_Integer)lua_rawlen(L,-1);i++) {
+                lua_rawgeti(L,-1,i);
+                if (!lua_istable(L,-1) || lua_rawlen(L,-1)!=2) return luaL_error(L,"syntax long_strings must hold {open, close} pairs");
+                lua_rawgeti(L,-1,1);
+                copy_field(L,key,s.long_open[s.long_count],sizeof s.long_open[0]);
+                lua_pop(L,1);
+                lua_rawgeti(L,-1,2);
+                copy_field(L,key,s.long_close[s.long_count],sizeof s.long_close[0]);
+                lua_pop(L,2);
+                s.long_count++;
+            }
+        } else if (!strcmp(key,"markup") || !strcmp(key,"properties")) {
+            luaL_checktype(L,-1,LUA_TBOOLEAN);
+            if (!strcmp(key,"markup")) s.markup=lua_toboolean(L,-1);
+            else s.properties=lua_toboolean(L,-1);
+        } else if (!strcmp(key,"word_chars")) copy_field(L,key,s.word_chars,sizeof s.word_chars);
+        else if (!strcmp(key,"name")) copy_field(L,key,s.name,sizeof s.name);
         else if (!strcmp(key,"line_comment")) copy_field(L,key,s.line_comment,sizeof s.line_comment);
         else if (!strcmp(key,"strings")) copy_field(L,key,s.quotes,sizeof s.quotes);
-        else if (!strcmp(key,"directive")) copy_field(L,key,s.directive,2);
+        else if (!strcmp(key,"directive")) copy_field(L,key,s.directive,sizeof s.directive);
         else if (!strcmp(key,"escape")) {
             char escape[2];
             copy_field(L,key,escape,sizeof escape);
@@ -260,6 +318,12 @@ static int set_syntax(lua_State *L) {
     return 0;
 }
 
+Command command_named(const char *name) {
+    if (!strcmp(name,"cancel")) return ESCAPE;
+    for (int id=0;id<COMMAND_COUNT;id++) if (!strcmp(names[id],name)) return (Command)id;
+    return NONE;
+}
+
 static int set_keymap(lua_State *L) {
     static const char *const modes[]={"normal","insert","visual","all",NULL};
     static const Mode mode_ids[]={NORMAL,INSERT,VISUAL,ANY};
@@ -272,13 +336,13 @@ static int set_keymap(lua_State *L) {
     const char *key=string_arg(L,3);
     luaL_argcheck(L,strlen(key)<sizeof b.key && !strpbrk(key," \r\t\n"),3,"invalid key or sequence");
     strcpy(b.key,key);
-    const char *name=string_arg(L,4);
-    if (!strcmp(name,"cancel")) b.command=ESCAPE;
+    // The action is a name, or a function to call.
+    bool function=lua_isfunction(L,4);
+    if (function) b.command=RUN_LUA;
     else {
-        int id=0;
-        while (id<COMMAND_COUNT && strcmp(names[id],name)) id++;
-        if (id==COMMAND_COUNT) return luaL_error(L,"unknown action '%s'",name);
-        b.command=(Command)id;
+        const char *name=string_arg(L,4);
+        b.command=command_named(name);
+        if (b.command==NONE || b.command==RUN_LUA) return luaL_error(L,"unknown action '%s'",name);
     }
     for (int i=0;i<map->count;i++) {
         const Binding *old=&map->entries[i];
@@ -287,6 +351,10 @@ static int set_keymap(lua_State *L) {
     }
     if ((size_t)map->count==sizeof map->entries/sizeof map->entries[0])
         return luaL_error(L,"too many bindings (maximum 1024)");
+    if (function) {
+        lua_pushvalue(L,4);
+        b.ref=luaL_ref(L,LUA_REGISTRYINDEX);
+    }
     map->entries[map->count++]=b;
     return 0;
 }
@@ -295,6 +363,8 @@ typedef struct {
     Keymap map;
     const char *source,*base;
     size_t length;
+    void (*api)(lua_State *L, void *user); /* adds the functions keys can call to ge */
+    void *user;
 } ConfigLoad;
 
 static int evaluate(lua_State *L) {
@@ -307,7 +377,7 @@ static int evaluate(lua_State *L) {
     lua_setfield(L,-2,"cpath");
     lua_pop(L,1);
 
-    static const luaL_Reg options[]={{"set",set_option},{"color",set_color},{"background",set_background},{"syntax",set_syntax},{NULL,NULL}};
+    static const luaL_Reg options[]={{"set",set_option},{"color",set_color},{"background",set_background},{"syntax",set_syntax},{"lsp",set_lsp},{NULL,NULL}};
     lua_newtable(L);
     lua_pushlightuserdata(L,&load->map);
     luaL_setfuncs(L,options,1);
@@ -317,6 +387,7 @@ static int evaluate(lua_State *L) {
     lua_setfield(L,-2,"set");
     lua_setfield(L,-2,"keymap");
     lua_setglobal(L,"ge");
+    if (load->api) load->api(L,load->user);
     if (luaL_loadbufferx(L,load->source,load->length,"@init.lua","t")!=LUA_OK)
         return lua_error(L);
     lua_call(L,0,0);
@@ -324,7 +395,8 @@ static int evaluate(lua_State *L) {
     return 0;
 }
 
-bool load_config(Keymap *out,const char *source,size_t length,const char *base,char *message,size_t capacity) {
+bool load_config(Keymap *out,const char *source,size_t length,const char *base,char *message,size_t capacity,
+                 void (*api)(lua_State *L, void *user), void *user) {
 #ifdef _WIN32
     bool readline=false;
 #else
@@ -333,7 +405,7 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
     ConfigLoad load={.map={.font_size=16,.resize_step=24,.theme=rose_pine,.scroll_margin=8,
                            .center_half_page=true,.auto_indent=true,.readline_words=readline,
                            .scrollback=10000},
-                     .source=source,.base=base,.length=length};
+                     .source=source,.base=base,.length=length,.api=api,.user=user};
     lua_State *L=luaL_newstate();
     if (!L) {
         snprintf(message,capacity,"Out of memory loading init.lua");
@@ -342,11 +414,21 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
     lua_pushcfunction(L,evaluate);
     lua_pushlightuserdata(L,&load);
     bool ok=lua_pcall(L,1,0,0)==LUA_OK;
-    if (ok) *out=load.map;
-    else {
-        const char *why=lua_tostring(L,-1);
-        snprintf(message,capacity,"%s",why ? why : "init.lua raised a non-string error");
+    if (ok) {
+        // Keys may call functions from init.lua, so its state lives on with the Keymap.
+        lua_pushboolean(L,1);
+        lua_setfield(L,LUA_REGISTRYINDEX,"ge_loaded");
+        load.map.lua=L;
+        *out=load.map;
+        return true;
     }
+    const char *why=lua_tostring(L,-1);
+    snprintf(message,capacity,"%s",why ? why : "init.lua raised a non-string error");
     lua_close(L);
-    return ok;
+    return false;
+}
+
+void free_config(Keymap *map) {
+    if (map->lua) lua_close(map->lua);
+    map->lua=NULL;
 }

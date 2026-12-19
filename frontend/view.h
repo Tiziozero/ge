@@ -3,6 +3,7 @@
 #include "terminal.h"
 #include "explorer.h"
 #include "search.h"
+#include "lsp.h"
 #include "wallpaper.h"
 #include "../engine/modal.h"
 #include <SDL3/SDL.h>
@@ -17,6 +18,7 @@ typedef struct {
 typedef struct {
     PanelKind kind;
     char *path;
+    const FileDiagnostics *diagnostics; /* from a language server, refreshed every frame */
     Editor editor;
     union { Explorer explorer; Terminal *terminal; ImageView image; };
 } Panel;
@@ -49,6 +51,8 @@ typedef struct {
     char notice[1024];
     char recording; /* the macro being recorded, or zero */
     char hint[128]; /* a quiet confirmation in the status bar */
+    char *hover;    /* a language server's note on the name under the cursor, until the next key */
+    int caret_x, caret_y; /* where the focused file's cursor was last drawn */
     FileList clip;  /* files waiting to be pasted inside ge */
     Backdrop backdrop;
     const Keymap *keys; /* settings from init.lua, including syntax rules */
@@ -63,3 +67,4 @@ int tab_at(const View *view, float x, float y);
 int entry_at(const View *view, float x, float y);
 void pointer(View *view, float x, float y, bool press);
 Mode pane_mode(const View *v, const Panel *p);
+const char *syntax_name(const Keymap *keys, const char *path);

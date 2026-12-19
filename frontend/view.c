@@ -203,9 +203,12 @@ int visible_rows(View *v, Rect box) {
 typedef struct {
     const Keymap *keys;
     const Syntax *syntax;
-    int state;      /* 0 code, 1 inside a block comment, 2 inside a string */
+    int state;          /* 0 code, 1 inside a block comment, 2 inside a string, 3 inside a long string */
     char quote;
-    bool declare;   /* the next name is being declared, as after "fn" */
+    const char *close;  /* what ends the long string */
+    bool declare;       /* the next name is being declared, as after "fn" */
+    bool tag, tag_name; /* inside an HTML <tag>; its name comes next */
+    int depth;          /* CSS { } nesting */
 } Lexer;
 
 static const Syntax *syntax_for(const Keymap *keys, const char *path) {
@@ -217,11 +220,26 @@ static const Syntax *syntax_for(const Keymap *keys, const char *path) {
     return NULL;
 }
 
+const char *syntax_name(const Keymap *keys, const char *path) {
+    const Syntax *s=syntax_for(keys,path);
+    return s ? s->name : NULL;
+}
+
 static bool word_char(unsigned char c) { return SDL_isalnum(c) || c=='_' || c>=128; }
+
+// A language can let names hold more characters, though a name never starts with a dash.
+static bool name_char(const Syntax *s, unsigned char c, bool first) {
+    return word_char(c) || (c && strchr(s->word_chars,c) && !(first && c=='-'));
+}
 
 static bool starts(const char *bytes, size_t at, size_t end, const char *text) {
     size_t n=strlen(text);
     return n && end-at>=n && !memcmp(bytes+at,text,n);
+}
+
+static size_t skip_blanks(const char *b, size_t at, size_t end) {
+    while (at<end && (b[at]==' ' || b[at]=='\t')) at++;
+    return at;
 }
 
 // Read one token at *pos, no further than end, and return its color.
@@ -246,12 +264,64 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
         *pos=at;
         return THEME_GOLD;
     }
+    if (lx->state==3) {
+        while (at<end && !starts(b,at,end,lx->close)) at++;
+        if (at<end) { at+=strlen(lx->close); lx->state=0; }
+        *pos=at;
+        return THEME_GOLD;
+    }
     unsigned char ch=(unsigned char)b[at];
-    if (starts(b,at,end,s->line_comment)) { *pos=end; return THEME_SUBTLE; }
+    // Block comments first, so Lua's --[[ is not taken for a -- line comment.
     if (starts(b,at,end,s->block_open)) {
         lx->state=1;
         *pos=at+strlen(s->block_open);
         return *pos<end ? lex(lx,b,pos,end) : THEME_SUBTLE;
+    }
+    if (starts(b,at,end,s->line_comment)) { *pos=end; return THEME_SUBTLE; }
+    for (int i=0;i<s->long_count;i++) {
+        if (!starts(b,at,end,s->long_open[i])) continue;
+        lx->state=3;
+        lx->close=s->long_close[i];
+        *pos=at+strlen(s->long_open[i]);
+        return *pos<end ? lex(lx,b,pos,end) : THEME_GOLD;
+    }
+    // HTML: tags hold a name, attributes and quoted values; text between tags stays plain.
+    if (s->markup) {
+        if (lx->tag) {
+            if (ch=='>' || starts(b,at,end,"/>")) {
+                lx->tag=lx->tag_name=false;
+                *pos=at+(ch=='>' ? 1 : 2);
+                return THEME_SUBTLE;
+            }
+            if (ch && strchr(s->quotes,ch)) {
+                lx->state=2;
+                lx->quote=(char)ch;
+                *pos=at+1;
+                return THEME_GOLD;
+            }
+            if (name_char(s,ch,true)) {
+                while (at<end && (name_char(s,(unsigned char)b[at],false) || b[at]==':')) at++;
+                *pos=at;
+                bool named=lx->tag_name;
+                lx->tag_name=false;
+                return named ? THEME_FOAM : THEME_IRIS;
+            }
+            *pos=at+1;
+            return ch=='=' ? THEME_LOVE : THEME_TEXT;
+        }
+        if (ch=='<' && at+1<end && (SDL_isalpha((unsigned char)b[at+1]) || b[at+1]=='/' || b[at+1]=='!')) {
+            lx->tag=lx->tag_name=true;
+            *pos=at+(b[at+1]=='/' || b[at+1]=='!' ? 2 : 1);
+            return THEME_SUBTLE;
+        }
+        if (ch=='&') {
+            size_t stop=at+1;
+            while (stop<end && stop-at<12 && (SDL_isalnum((unsigned char)b[stop]) || b[stop]=='#')) stop++;
+            if (stop<end && b[stop]==';') { *pos=stop+1; return THEME_LOVE; }
+        }
+        while (++at<end && b[at]!='<' && b[at]!='&' && !starts(b,at,end,s->block_open)) {}
+        *pos=at;
+        return THEME_TEXT;
     }
     if (ch && strchr(s->quotes,ch)) {
         lx->state=2;
@@ -259,12 +329,15 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
         *pos=at+1;
         return THEME_GOLD;
     }
-    if (*s->directive && ch==(unsigned char)*s->directive) {
-        do at++; while (at<end && word_char((unsigned char)b[at]));
+    if (ch && strchr(s->directive,ch) && at+1<end && name_char(s,(unsigned char)b[at+1],false)) {
+        do at++; while (at<end && name_char(s,(unsigned char)b[at],false));
         *pos=at;
         return THEME_IRIS;
     }
-    if (word_char(ch)) {
+    // A dash starts a name when a letter or second dash follows, as in -webkit- or --accent.
+    bool dashed=ch=='-' && strchr(s->word_chars,'-') && at+1<end &&
+                (b[at+1]=='-' || SDL_isalpha((unsigned char)b[at+1]));
+    if (name_char(s,ch,true) || dashed) {
         bool declared=lx->declare;
         lx->declare=false;
         if (SDL_isdigit(ch)) {
@@ -273,7 +346,8 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
             return THEME_ROSE;
         }
         size_t start=at;
-        while (at<end && word_char((unsigned char)b[at])) at++;
+        if (dashed) at++;
+        while (at<end && name_char(s,(unsigned char)b[at],false)) at++;
         *pos=at;
         size_t n=at-start;
         const Word *w=lx->keys->words+s->first;
@@ -284,11 +358,15 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
             return roles[w->kind];
         }
         if (declared) return THEME_ROSE;
-        while (at<end && (b[at]==' ' || b[at]=='\t')) at++;
-        return at<end && b[at]=='(' ? THEME_ROSE : THEME_TEXT;
+        size_t next=skip_blanks(b,at,end);
+        // CSS: inside a rule, a name before a colon is a property.
+        if (s->properties && lx->depth>0 && next<end && b[next]==':') return THEME_FOAM;
+        return next<end && b[next]=='(' ? THEME_ROSE : THEME_TEXT;
     }
     *pos=at+1;
     if (ch!=' ' && ch!='\t') lx->declare=false;
+    if (ch=='{') lx->depth++;
+    if (ch=='}' && lx->depth>0) lx->depth--;
     return strchr("+-*/%=<>!&|^?:~",ch) ? THEME_LOVE : THEME_TEXT;
 }
 
@@ -300,6 +378,30 @@ static void lex_until(Lexer *lx, const Document *d, size_t to) {
         while (at<end) lex(lx,d->bytes,&at,end);
         if (end>=d->length) break;
         at=next_char(d,end);
+    }
+}
+
+// A wavy line under part of a row: short dashes that step up and down.
+static void squiggle(View *v, int x, int y, int width, unsigned color) {
+    for (int i=0; i<width; i+=2) fill(v,(Rect){x+i,y+(i/2)%2,SDL_min(2,width-i),1},color);
+}
+
+// Underline what a language server found on one line: errors in red, warnings in gold.
+static void draw_diagnostics(View *v, const Panel *panel, int line, size_t start, size_t end,
+                             int x, int y, size_t left, size_t cols) {
+    const FileDiagnostics *f=panel->diagnostics;
+    const Document *d=&panel->editor.doc;
+    for (int i=0; f && i<f->count; i++) {
+        const Diagnostic *item=&f->items[i];
+        if (item->severity>2 || line<item->line || line>item->end_line) continue;
+        size_t from=line==item->line ? SDL_min(start+(size_t)item->col,end) : start;
+        size_t to=line==item->end_line ? SDL_min(start+(size_t)item->end_col,end) : end;
+        size_t a=column(d,from), b=to>from ? column(d,to) : a+1;
+        a=SDL_max(a,left);
+        b=SDL_min(b,left+cols);
+        if (b<=a) continue;
+        squiggle(v,x+(int)(a-left)*v->cell,y+v->height-4,(int)(b-a)*v->cell,
+                 tint(v,item->severity==1 ? THEME_LOVE : THEME_GOLD));
     }
 }
 
@@ -331,7 +433,11 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
     size_t line = line_start(d,p->cursor);
     size_t start = p->top;
     if (highlight) lex_until(&lx,d,start);
-    for (int row=0; row<drawn; row++) {
+    // Language servers count lines from 0.
+    int number=0;
+    if (panel->diagnostics && panel->diagnostics->count)
+        for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) number++;
+    for (int row=0; row<drawn; row++, number++) {
         int y=content.y+row*v->height;
         int x=content.x;
         size_t end = line_end(d,start);
@@ -347,8 +453,11 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
         }
         if (active && start == line) {
             int caret=x+(int)(col-p->left)*v->cell;
+            v->caret_x=caret;
+            v->caret_y=y;
+            // A thin bar while typing; a full block otherwise, with its character redrawn on top.
             if (v->modal.mode==INSERT) fill(v,(Rect){caret,y,2,v->height-4},tint(v,THEME_FOAM));
-            else fill(v,(Rect){caret,y+v->height-4,v->cell,2},tint(v,THEME_ROSE));
+            else fill(v,(Rect){caret,y-2,v->cell,v->height},tint(v,THEME_ROSE));
         }
         size_t i=at_column(d,start,p->left);
         size_t c=column(d,i), token_end=start;
@@ -370,6 +479,14 @@ static void draw_pane(View *v, Panel *panel, Rect box, bool active) {
             if (!highlight || i-run>1 || d->bytes[run]!=' ')
                 label(v,x+(int)(first-p->left)*v->cell,y,d->bytes+run,i-run,tint(v,role));
         }
+        // Cover the character's first drawing, then draw it again in the background color.
+        if (active && start==line && v->modal.mode!=INSERT && p->cursor<end &&
+            d->bytes[p->cursor]!='\t' && col>=p->left && col<p->left+cols) {
+            int caret=x+(int)(col-p->left)*v->cell;
+            fill(v,(Rect){caret,y-2,v->cell,v->height},tint(v,THEME_ROSE));
+            label(v,caret,y,d->bytes+p->cursor,next_char(d,p->cursor)-p->cursor,tint(v,THEME_BASE));
+        }
+        if (panel->diagnostics) draw_diagnostics(v,panel,number,start,end,x,y,p->left,cols);
         // Finish the line, even past the right edge, so the next one starts in the right state.
         while (highlight && token_end<end) lex(&lx,d->bytes,&token_end,end);
         if (end == d->length) break;
@@ -529,6 +646,41 @@ static void draw_search(View *v, int w, int h) {
     }
 }
 
+// K: a language server's note on the name under the cursor, in a card just below it,
+// or above it when there is no room below. Long lines are cut at the card's edge.
+static void draw_hover(View *v, int w, int h) {
+    enum { MOST_LINES=14, MOST_COLUMNS=88 };
+    const char *starts[MOST_LINES];
+    size_t lengths[MOST_LINES];
+    int rows=0, widest=0;
+    for (const char *line=v->hover; *line && rows<MOST_LINES; ) {
+        size_t n=strcspn(line,"\n");
+        // Servers space their notes out with blank lines; the card keeps it compact.
+        size_t blank=0;
+        while (blank<n && (line[blank]==' ' || line[blank]=='\t' || line[blank]=='\r')) blank++;
+        if (blank==n) {
+            line+=n+(line[n]=='\n');
+            continue;
+        }
+        starts[rows]=line;
+        lengths[rows]=n;
+        widest=SDL_max(widest,span_width(v->font,line,n));
+        rows++;
+        line+=n+(line[n]=='\n');
+    }
+    if (!rows) return;
+    int width=SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD;
+    width=SDL_min(width,w-2*MARGIN);
+    Rect box={SDL_clamp(v->caret_x-PAD,MARGIN,SDL_max(MARGIN,w-MARGIN-width)),v->caret_y+v->height+4,
+              width,rows*v->height+PAD};
+    if (box.y+box.h>h-v->bar-MARGIN) box.y=v->caret_y-box.h-4;
+    card(v,box,veil(v,9),border_color(v));
+    clip_to(v,inset(box,PAD/2));
+    for (int i=0;i<rows;i++)
+        label(v,box.x+PAD,box.y+PAD/2+i*v->height,starts[i],lengths[i],tint(v,i ? THEME_TEXT : THEME_FOAM));
+    SDL_SetRenderClipRect(v->renderer,NULL);
+}
+
 // The explorer filter shares the search box, narrowing the explorer behind it as you type.
 static void draw_filter(View *v, int w, const Explorer *x) {
     char status[64];
@@ -569,6 +721,15 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
             unsigned fg=terminal_color(v,t,cell.fg),bg=terminal_color(v,t,cell.bg);
             if (cell.attrs.reverse) { unsigned tmp=fg; fg=bg; bg=tmp; }
             if (terminal_chosen(t,line,c)) bg=tint(v,THEME_SELECTION);
+            // The search match, as files show theirs.
+            if (t->found_len && line==t->found.line && c>=t->found.col && c<t->found.col+t->found_len)
+                bg=tint(v,THEME_SELECTION);
+            // The scrollback cursor is a full block, as in files: the cell takes the accent
+            // and its character the background color.
+            if (active && t->browsing && line==t->cursor.line && c==t->cursor.col) {
+                bg=tint(v,THEME_ROSE);
+                fg=tint(v,THEME_BASE);
+            }
             bool blank=!cell.chars[0] || cell.chars[0]==UINT32_MAX;
             if (used && (blank || color!=fg || used+4*VTERM_MAX_CHARS_PER_CELL>=sizeof run)) {
                 label(v,content.x+first*v->cell,y,run,used,color);
@@ -577,11 +738,9 @@ static void draw_terminal(View *v,Terminal *t,Rect box,bool active) {
             if (c==cols) break;
             int x=content.x+c*v->cell;
             if (bg!=tint(v,THEME_BASE)) fill(v,(Rect){x,y-2,v->cell,v->height},bg);
-            // The shell's cursor is a bar; the scrollback cursor is underlined, as in Normal mode.
+            // The shell's cursor is a bar, as while typing in a file.
             if (active && !t->browsing && line==t->kept+caret.row && c==caret.col)
                 fill(v,(Rect){x,y,2,v->height-4},tint(v,THEME_ROSE));
-            if (active && t->browsing && line==t->cursor.line && c==t->cursor.col)
-                fill(v,(Rect){x,y+v->height-4,v->cell,2},tint(v,THEME_ROSE));
             if (blank) continue;
             if (!used) { first=c; color=fg; }
             for (int j=0;j<VTERM_MAX_CHARS_PER_CELL && cell.chars[j];j++)
@@ -877,11 +1036,19 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     unsigned subtle=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),40);
     char info[96]="";
     int left=chip.x+chip.w+12, right=w-PAD;
+    const Diagnostic *here=NULL;
     if (panel->kind==PANEL_EDITOR) {
         const Document *d=&panel->editor.doc;
         size_t line=1, cursor=panel->editor.caret.cursor;
         for (const char *p=d->bytes;(p=memchr(p,'\n',(size_t)(d->bytes+cursor-p)));p++) line++;
         SDL_snprintf(info,sizeof info,"%u:%u",(unsigned)line,(unsigned)column(d,cursor)+1);
+        // The most serious problem on the cursor's line, for its message.
+        const FileDiagnostics *f=panel->diagnostics;
+        for (int i=0; f && i<f->count; i++) {
+            const Diagnostic *item=&f->items[i];
+            if (item->severity<=2 && (int)line-1>=item->line && (int)line-1<=item->end_line &&
+                (!here || item->severity<here->severity)) here=item;
+        }
     } else if (panel->kind==PANEL_IMAGE) {
         int wide=panel->image.texture->w, high=panel->image.texture->h;
         if (panel->image.scale>0) SDL_snprintf(info,sizeof info,"%d × %d   %.0f%%",wide,high,100*panel->image.scale);
@@ -898,6 +1065,20 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     }
     right_label(v,right,chip,info,subtle);
     right-=text_width(font,info)+2*PAD;
+    // How many errors and warnings the language server found in this file.
+    const FileDiagnostics *found=panel->kind==PANEL_EDITOR ? panel->diagnostics : NULL;
+    if (found && found->warnings) {
+        char text[32];
+        SDL_snprintf(text,sizeof text,"%d warning%s",found->warnings,found->warnings==1 ? "" : "s");
+        right_label(v,right,chip,text,tint(v,THEME_GOLD));
+        right-=text_width(font,text)+2*PAD;
+    }
+    if (found && found->errors) {
+        char text[32];
+        SDL_snprintf(text,sizeof text,"%d error%s",found->errors,found->errors==1 ? "" : "s");
+        right_label(v,right,chip,text,tint(v,THEME_LOVE));
+        right-=text_width(font,text)+2*PAD;
+    }
     if (*recording) {
         ui_label(v,left,chip,recording,mix(tint(v,THEME_BASE),tint(v,THEME_ROSE),70));
         left+=text_width(font,recording)+2*PAD;
@@ -924,6 +1105,11 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
         left+=text_width(font,info)+2*PAD;
     }
     if (*v->hint) ellipsized(v,left,chip,right-left,v->hint,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),60));
+    else if (here) {
+        // The message takes the path's place while the cursor is on its line.
+        ellipsized(v,left,chip,right-left,here->message,tint(v,here->severity==1 ? THEME_LOVE : THEME_GOLD));
+        return;
+    }
     else if (v->clip.count && panel->kind==PANEL_EXPLORER) {
         SDL_snprintf(info,sizeof info,"%d %s, ready to paste",v->clip.count,v->clip.cut ? "cut" : "copied");
         ellipsized(v,left,chip,right-left,info,subtle);
@@ -1077,6 +1263,7 @@ void draw(View *v) {
         SDL_SetRenderClipRect(v->renderer,NULL);
     } else draw_status(v,&current->panels[t->focus],w,h);
     if (v->shell.editing || v->shell.visible) prompt(v,w,h);
+    if (v->hover) draw_hover(v,w,h);
     if (v->search.mode) draw_search(v,w,h);
     if (v->file_action==ENTRY_FILTER) draw_filter(v,w,&current->panels[t->focus].explorer);
     if (v->dialog.count) draw_dialog(v,w,h);

@@ -5,17 +5,20 @@
 #include <stdint.h>
 #include <string.h>
 
+int lookup_ref;
+
 Command lookup(const Keymap *map, Scope scope, Mode mode, const char *key) {
     if (mode==LINES) mode=VISUAL;
-    int best=-1;
+    int best=-1, ref=0;
     Command command=NONE;
     for (int i=0;i<map->count;i++) {
         const Binding *b=&map->entries[i];
         if ((b->scope!=scope && b->scope!=S_GLOBAL) || (b->mode!=mode && b->mode!=ANY) ||
             strcmp(key,b->key)) continue;
         int rank=2*(b->scope==scope)+(b->mode==mode);
-        if (rank>best) { best=rank; command=b->command; }
+        if (rank>best) { best=rank; command=b->command; ref=b->ref; }
     }
+    if (command==RUN_LUA) lookup_ref=ref;
     return command;
 }
 

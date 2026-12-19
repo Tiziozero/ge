@@ -23,7 +23,7 @@ typedef enum {
     CREATE_ENTRY, CREATE_FOLDER, RENAME_ENTRY, DELETE_ENTRY, TERM_ENTER, POINTER_SELECT, POINTER_MOVE,
     COPY_FILES, PUT_FILES, CUT_OS, COPY_PATH, MOVE_TO, MARK_ENTRY, MARK_ALL, EXTEND_UP, EXTEND_DOWN,
     SORT_DIR, TOGGLE_HIDDEN, POINTER_TOGGLE, POINTER_RANGE,
-    JUMP_BACK, JUMP_FORWARD, RECORD_MACRO, PLAY_MACRO, REPLAY_MACRO, GREP_WORD, SEARCH_BACK, REPEAT_CHANGE, NEXT_TAB, PREVIOUS_TAB, NEW_WINDOW, FULLSCREEN, COMMAND_COUNT
+    JUMP_BACK, JUMP_FORWARD, RECORD_MACRO, PLAY_MACRO, REPLAY_MACRO, GREP_WORD, SEARCH_BACK, REPEAT_CHANGE, NEXT_TAB, PREVIOUS_TAB, NEW_WINDOW, FULLSCREEN, DEFINITION, HOVER, NEXT_ERROR, PREVIOUS_ERROR, RUN_LUA, COMMAND_COUNT
 } Command;
 
 typedef struct {
@@ -68,9 +68,27 @@ typedef struct {
     int extension_count, first, count;  /* this language's words in Keymap.words */
     char line_comment[8], block_open[8], block_close[8], quotes[8], directive[4];
     char escape;
+    char long_open[2][8], long_close[2][8]; /* strings that span lines, such as """ ... """ */
+    int long_count;
+    char word_chars[4]; /* characters names may also hold, such as - in CSS or $ in JavaScript */
+    bool markup;        /* HTML: <tags> with attributes; quotes only count inside tags */
+    bool properties;    /* CSS: a name followed by : inside { } is a property */
 } Syntax;
 
-typedef struct { Scope scope; Mode mode; char key[48]; Command command; } Binding;
+typedef struct {
+    Scope scope;
+    Mode mode;
+    char key[48];
+    Command command;
+    int ref; /* for RUN_LUA: the Lua function to call, kept in the registry */
+} Binding;
+
+// A language server: the program to run and the languages (syntax names) it handles.
+enum { MAX_SERVERS=4 };
+typedef struct {
+    char name[24], args[8][128], languages[4][24];
+    int arg_count, language_count;
+} LspServer;
 typedef struct {
     Binding entries[1024];
     int count, font_size, resize_step;
@@ -86,9 +104,14 @@ typedef struct {
     Syntax syntaxes[MAX_SYNTAXES];
     Word words[MAX_WORDS];
     int syntax_count, word_count;
+    LspServer servers[MAX_SERVERS];
+    int server_count;
+    void *lua; /* the lua_State init.lua ran in, kept for the functions keys call */
 } Keymap;
 
 Command lookup(const Keymap *map, Scope scope, Mode mode, const char *key);
+// When lookup returns RUN_LUA, the function it found.
+extern int lookup_ref;
 void selection(const Modal *m, Editor *e, size_t *lo, size_t *hi);
 void normalize(Modal *m, Editor *e);
 size_t word_at(const Document *d, size_t pos, size_t *end);

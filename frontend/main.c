@@ -1,5 +1,6 @@
 #include "view.h"
 #include "../engine/config.h"
+#include <lauxlib.h>
 #include <SDL3/SDL_main.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,14 @@ typedef struct {
     Panel *change_panel;
     Edit *change_from;
     bool repeating, interface_key;
+    Lsp *servers[MAX_SERVERS]; /* started when a file one of them handles is open */
+    bool reported[MAX_SERVERS];  /* a failure has been shown once */
+    Panel *definition_from;    /* the pane that asked for a definition, until it is answered */
+    int definition_server;
+    Panel *hover_from;         /* the same for a hover card */
+    int hover_server;
+    bool in_binding;           /* a key's Lua function is running */
+    bool reload_later;         /* reload init.lua once that function returns */
 } App;
 static void finish_path(App *a);
 static void complete_path(View *v);
@@ -78,6 +87,15 @@ static bool poll_terminals(App *a) {
 }
 
 // Returns true while something needs regular polling.
+static bool language_servers(App *a);
+static void lua_api(lua_State *L, void *user);
+static void act(App *a, Command cmd, const char *name, bool printable);
+static void run_binding(App *a, int ref);
+static void ask_definition(App *a);
+static void ask_hover(App *a);
+static void saved_file(App *a, Panel *p);
+static void goto_problem(App *a, bool next);
+
 static bool background(App *a) {
     bool running=poll_terminals(a);
     Shell *shell=&a->view.shell;
@@ -94,6 +112,7 @@ static bool background(App *a) {
         if (!shell->process && !a->view.file_action && !a->view.dialog.count) refresh_explorers(a);
         if (shell->visible && (before!=shell->received || !shell->process)) draw(&a->view);
     }
+    running|=language_servers(a);
     return running || search->thread || shell->process;
 }
 
@@ -188,6 +207,7 @@ static bool save(App *a,const char *path) {
         doc->dirty=false;
         panel(a)->editor.saved=panel(a)->editor.current;
         panel(a)->editor.joining=false;
+        saved_file(a,panel(a));
     }
     SDL_free(temp);
     return ok;
@@ -410,7 +430,7 @@ static bool reload_map(App *a) {
     }
     Keymap next;
     char detail[1024];
-    bool ok=load_config(&next,source,length,base,detail,sizeof detail);
+    bool ok=load_config(&next,source,length,base,detail,sizeof detail,lua_api,a);
     SDL_free(source);
     if (!ok) {
         error(a,detail);
@@ -420,11 +440,16 @@ static bool reload_map(App *a) {
         char message[1200];
         SDL_snprintf(message,sizeof message,"Font could not be loaded: %s\n%s",next.font,SDL_GetError());
         error(a,message);
-        if (a->view.font || !set_font(&a->view,"auto",16)) return false;
+        if (a->view.font || !set_font(&a->view,"auto",16)) {
+            free_config(&next);
+            return false;
+        }
         next.font[0]=0;
         next.font_size=16;
     }
     if (!backdrop_set(&a->view.backdrop,a->view.renderer,&next.wallpaper)) error(a,SDL_GetError());
+    // The old init.lua's functions go with it.
+    free_config(&a->map);
     a->map=next;
     a->view.theme=next.theme;
     SDL_SetWindowBordered(a->window,!next.borderless);
@@ -492,7 +517,12 @@ static void go_jump(App *a,bool back) {
 static void accept_search(App *a,OpenTarget target) {
     Search *s=&a->view.search;
     Editor *e=&panel(a)->editor;
-    if (s->mode==FIND_TEXT) {
+    if (s->mode==FIND_TEXT && s->terminal) {
+        if (!s->found) return;
+        // Keep the search for n and N.
+        SDL_strlcpy(s->terminal->query,s->query,sizeof s->terminal->query);
+        s->terminal->backward=s->reverse;
+    } else if (s->mode==FIND_TEXT) {
         if (!s->found) return;
         push_jump(a,s->origin.cursor);
         e->backward=s->reverse;
@@ -1157,10 +1187,7 @@ static void repeat_change(App *a,unsigned times);
 static void dispatch(App *a, const char *name, bool printable) {
     Panel *old=panel(a);
     Editor *e=&old->editor;
-    Tab *t=&page(a)->layout;
     Modal *m=&a->view.modal;
-    Shell *shell=&a->view.shell;
-    Search *s=&a->view.search;
     Scope scope=input_scope(&a->view,old->kind);
     Mode mode=input_mode(&a->view,scope,old);
     const char *token=printable && !strcmp(name," ") ? "Space" :
@@ -1186,9 +1213,29 @@ static void dispatch(App *a, const char *name, bool printable) {
     bool consumed=false;
     cmd=sequence_key(a,scope,mode,token,cmd,&consumed);
     if (consumed) return;
+    if (cmd==RUN_LUA) { run_binding(a,lookup_ref); return; }
+    act(a,cmd,name,printable);
+}
+
+// Carry out a command, as a key bound to it would. Lua's ge.run comes here too.
+static void act(App *a, Command cmd, const char *name, bool printable) {
+    Panel *old=panel(a);
+    Editor *e=&old->editor;
+    Tab *t=&page(a)->layout;
+    Modal *m=&a->view.modal;
+    Shell *shell=&a->view.shell;
+    Search *s=&a->view.search;
+    Scope scope=input_scope(&a->view,old->kind);
+    const char *token=printable && !strcmp(name," ") ? "Space" :
+                      printable && !strcmp(name,",") ? "Comma" : name;
     const char *text=printable && cmd==NONE ? name : NULL;
     if (cmd>=ZOOM_IN && cmd<=ZOOM_RESET) { zoom(a,cmd); return; }
-    if (cmd==RELOAD) { reload_map(a); return; }
+    if (cmd==RELOAD) {
+        // A Lua function cannot reload the state it is running in, so that waits for it to return.
+        if (a->in_binding) a->reload_later=true;
+        else reload_map(a);
+        return;
+    }
     if (cmd==FULLSCREEN) {
         bool full=(SDL_GetWindowFlags(a->window) & SDL_WINDOW_FULLSCREEN)!=0;
         if (!SDL_SetWindowFullscreen(a->window,!full)) error(a,SDL_GetError());
@@ -1199,6 +1246,12 @@ static void dispatch(App *a, const char *name, bool printable) {
     if (scope==S_SEARCH) {
         if (cmd==ESCAPE) {
             e->caret=s->origin;
+            // A cancelled terminal search goes back to where it started.
+            if (s->terminal) {
+                s->terminal->cursor=s->term_origin;
+                s->terminal->scroll=s->term_scroll;
+                s->terminal->found_len=0;
+            }
             search_reset(s);
         } else if (cmd==ACCEPT || destination!=OPEN_HERE) accept_search(a,destination);
         else search_key(s,e,text,cmd);
@@ -1228,6 +1281,8 @@ static void dispatch(App *a, const char *name, bool printable) {
             SDL_strlcpy(a->view.hint,"Copied",sizeof a->view.hint);
         }
         if (result==TERM_COPY_FAILED) error(a,SDL_GetError());
+        if (result==TERM_NOT_FOUND)
+            SDL_strlcpy(a->view.hint,*old->terminal->query ? "No match" : "No search yet: press / first",sizeof a->view.hint);
         // Anything else that is not a workspace command does nothing here.
         if (result!=TERM_IGNORED || cmd<COMMAND_LINE || cmd==TERM_ENTER || cmd==NONE) return;
     }
@@ -1341,7 +1396,9 @@ static void dispatch(App *a, const char *name, bool printable) {
         default: if (cmd<COMMAND_LINE) return;
         }
     }
-    if (scope!=S_FILE && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
+    // A terminal's Normal mode can search its text; other file-only commands stop here.
+    bool terminal_find=scope==S_TERMINAL && old->terminal->browsing && cmd==FIND_TEXT;
+    if (scope!=S_FILE && !terminal_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
         (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
     if (cmd==NONE && printable && m->mode==INSERT) {
         size_t pos=e->caret.cursor;
@@ -1374,6 +1431,9 @@ static void dispatch(App *a, const char *name, bool printable) {
     case PLAY_MACRO: a->macro_wait=cmd; return;
     case REPEAT_CHANGE: repeat_change(a,a->macro_times); return;
     case REPLAY_MACRO: play_macro(a,a->last_macro,a->macro_times); return;
+    case DEFINITION: ask_definition(a); return;
+    case HOVER: ask_hover(a); return;
+    case NEXT_ERROR: case PREVIOUS_ERROR: goto_problem(a,cmd==NEXT_ERROR); return;
     case GREP_WORD: {
         size_t end, start=word_at(&e->doc,e->caret.cursor,&end);
         if (end==start || end-start>=sizeof s->query) return;
@@ -1391,6 +1451,13 @@ static void dispatch(App *a, const char *name, bool printable) {
         s->mode=cmd==SEARCH_BACK ? FIND_TEXT : cmd;
         s->reverse=cmd==SEARCH_BACK;
         s->origin=e->caret;
+        // In a terminal, Find searches what the shell printed.
+        if (s->mode==FIND_TEXT && old->kind==PANEL_TERMINAL) {
+            s->terminal=old->terminal;
+            s->term_origin=old->terminal->cursor;
+            s->term_scroll=old->terminal->scroll;
+            s->margin=a->map.scroll_margin;
+        }
         search_update(s,e);
         return;
     case FIND_NEXT: case FIND_PREV:
@@ -1771,6 +1838,410 @@ static SDL_HitTestResult SDLCALL hit_test(SDL_Window *window,const SDL_Point *at
     return SDL_HITTEST_NORMAL;
 }
 
+// Lua --------------------------------------------------------------------------------------------
+// Keys can call functions from init.lua. Those functions reach ge through the ge table below,
+// like Neovim's vim.api. They work while a key's function runs, not while init.lua loads.
+
+static App *app_for(lua_State *L) {
+    App *a=lua_touserdata(L,lua_upvalueindex(1));
+    if (!a->in_binding) luaL_error(L,"ge functions work inside a key's function, not while init.lua loads");
+    return a;
+}
+
+// The file in the focused pane, or an error for other panes.
+static Panel *file_pane(lua_State *L, App *a) {
+    Panel *p=panel(a);
+    if (p->kind!=PANEL_EDITOR) luaL_error(L,"this works in a file pane only");
+    return p;
+}
+
+// ge.run(action [, count]): any action a key can be bound to, such as "save" or "half_down".
+static int ge_run(lua_State *L) {
+    App *a=app_for(L);
+    const char *name=luaL_checkstring(L,1);
+    Command cmd=command_named(name);
+    if (cmd==NONE || cmd==RUN_LUA) return luaL_error(L,"unknown action '%s'",name);
+    lua_Integer count=luaL_optinteger(L,2,0);
+    a->view.modal.count=(unsigned)SDL_clamp(count,0,9999);
+    act(a,cmd,"",false);
+    return 0;
+}
+
+// ge.message(text): a quiet note in the status bar.
+static int ge_message(lua_State *L) {
+    App *a=app_for(L);
+    SDL_strlcpy(a->view.hint,luaL_checkstring(L,1),sizeof a->view.hint);
+    return 0;
+}
+
+// ge.mode(): "normal", "insert", "visual" or "visual line".
+static int ge_mode(lua_State *L) {
+    App *a=app_for(L);
+    static const char *const modes[]={"normal","insert","visual","visual line"};
+    lua_pushstring(L,modes[pane_mode(&a->view,panel(a))]);
+    return 1;
+}
+
+// ge.path(): the focused file, or the explorer's folder; nil for other panes and new files.
+static int ge_path(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=panel(a);
+    const char *path=p->kind==PANEL_EXPLORER ? p->explorer.dir : p->path;
+    if (path) lua_pushstring(L,path);
+    else lua_pushnil(L);
+    return 1;
+}
+
+// ge.cursor(): line and column, both counted from 1 (columns in bytes).
+static int ge_cursor(lua_State *L) {
+    Panel *p=file_pane(L,app_for(L));
+    const Document *d=&p->editor.doc;
+    size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
+    lua_Integer line=1;
+    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) line++;
+    lua_pushinteger(L,line);
+    lua_pushinteger(L,(lua_Integer)(cursor-start)+1);
+    return 2;
+}
+
+// ge.set_cursor(line, column): move there, both counted from 1.
+static int ge_set_cursor(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=file_pane(L,a);
+    lua_Integer line=luaL_checkinteger(L,1), col=luaL_optinteger(L,2,1);
+    p->editor.caret.cursor=offset_at(&p->editor.doc,(int)SDL_max(line-1,0),(int)SDL_max(col-1,0));
+    normalize(&a->view.modal,&p->editor);
+    return 0;
+}
+
+// The start and end of line n (from 1), or false when the file is shorter.
+static bool line_bounds(const Document *d, lua_Integer n, size_t *start, size_t *end) {
+    if (n<1) return false;
+    size_t at=0;
+    for (lua_Integer i=1;i<n;i++) {
+        const char *next=memchr(d->bytes+at,'\n',d->length-at);
+        if (!next) return false;
+        at=(size_t)(next-d->bytes)+1;
+    }
+    *start=at;
+    *end=line_end(d,at);
+    return true;
+}
+
+// ge.line([n]): the text of line n, or of the cursor's line.
+static int ge_line(lua_State *L) {
+    Panel *p=file_pane(L,app_for(L));
+    const Document *d=&p->editor.doc;
+    size_t start,end;
+    if (lua_isnoneornil(L,1)) {
+        start=line_start(d,p->editor.caret.cursor);
+        end=line_end(d,start);
+    } else if (!line_bounds(d,luaL_checkinteger(L,1),&start,&end)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L,d->bytes+start,end-start);
+    return 1;
+}
+
+// ge.line_count(): how many lines the file has.
+static int ge_line_count(lua_State *L) {
+    Panel *p=file_pane(L,app_for(L));
+    const Document *d=&p->editor.doc;
+    lua_Integer n=1;
+    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+d->length-c)));c++) n++;
+    lua_pushinteger(L,n);
+    return 1;
+}
+
+// ge.text(): the whole file.
+static int ge_text(lua_State *L) {
+    Panel *p=file_pane(L,app_for(L));
+    lua_pushlstring(L,p->editor.doc.bytes,p->editor.doc.length);
+    return 1;
+}
+
+// ge.selection(): the text selected in Visual mode, or nil.
+static int ge_selection(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=file_pane(L,a);
+    Modal *m=&a->view.modal;
+    size_t lo,hi;
+    if (m->mode!=VISUAL && m->mode!=LINES) { lua_pushnil(L); return 1; }
+    selection(m,&p->editor,&lo,&hi);
+    lua_pushlstring(L,p->editor.doc.bytes+lo,hi-lo);
+    return 1;
+}
+
+// ge.insert(text): type text at the cursor, as one step that u undoes.
+static int ge_insert(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=file_pane(L,a);
+    size_t at=p->editor.caret.cursor;
+    p->editor.joining=false;
+    if (!replace(&p->editor,at,at,luaL_checkstring(L,1))) return luaL_error(L,"out of memory");
+    p->editor.joining=false;
+    return 0;
+}
+
+// ge.set_line(n, text): replace the text of line n (from 1).
+static int ge_set_line(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=file_pane(L,a);
+    size_t start,end;
+    if (!line_bounds(&p->editor.doc,luaL_checkinteger(L,1),&start,&end))
+        return luaL_error(L,"the file has no line %d",(int)lua_tointeger(L,1));
+    p->editor.joining=false;
+    if (!replace(&p->editor,start,end,luaL_checkstring(L,2))) return luaL_error(L,"out of memory");
+    p->editor.joining=false;
+    normalize(&a->view.modal,&p->editor);
+    return 0;
+}
+
+// ge.open(path): open a file or folder in the focused pane.
+static int ge_open(lua_State *L) {
+    App *a=app_for(L);
+    const char *path=luaL_checkstring(L,1);
+    if (panel(a)->kind==PANEL_EDITOR && !discard(a)) return 0;
+    push_jump(a,panel(a)->editor.caret.cursor);
+    open_target(a,path,OPEN_HERE);
+    return 0;
+}
+
+// ge.shell(command): run a command, showing its output as Alt+; does.
+static int ge_shell(lua_State *L) {
+    App *a=app_for(L);
+    Shell *shell=&a->view.shell;
+    if (shell->process) return luaL_error(L,"a command is still running");
+    SDL_strlcpy(shell->command,luaL_checkstring(L,1),sizeof shell->command);
+    Panel *p=panel(a);
+    SDL_strlcpy(shell->dir,p->kind==PANEL_EXPLORER ? p->explorer.dir : "",sizeof shell->dir);
+    shell_start(shell);
+    return 0;
+}
+
+// ge.entry(): in an explorer, the full path of the selected file or folder; otherwise nil.
+static int ge_entry(lua_State *L) {
+    App *a=app_for(L);
+    Panel *p=panel(a);
+    const Explorer *x=&p->explorer;
+    if (p->kind!=PANEL_EXPLORER || x->selected<0 || x->selected>=x->count) { lua_pushnil(L); return 1; }
+    Entry item=visible_entry(x,x->selected);
+    lua_pushfstring(L,"%s%s",x->dir,item.name);
+    return 1;
+}
+
+static void lua_api(lua_State *L, void *user) {
+    static const luaL_Reg functions[]={
+        {"run",ge_run},{"message",ge_message},{"mode",ge_mode},{"path",ge_path},
+        {"cursor",ge_cursor},{"set_cursor",ge_set_cursor},{"line",ge_line},
+        {"line_count",ge_line_count},{"text",ge_text},{"selection",ge_selection},
+        {"insert",ge_insert},{"set_line",ge_set_line},{"open",ge_open},{"shell",ge_shell},
+        {"entry",ge_entry},{NULL,NULL}
+    };
+    lua_getglobal(L,"ge");
+    lua_pushlightuserdata(L,user);
+    luaL_setfuncs(L,functions,1);
+    lua_pop(L,1);
+}
+
+// A key bound to a function: call it with the count typed before the key (1 if none).
+// An error stops the function and shows in the status bar.
+static void run_binding(App *a, int ref) {
+    lua_State *L=a->map.lua;
+    if (!L) return;
+    unsigned count=a->view.modal.count;
+    a->view.modal.count=0;
+    lua_rawgeti(L,LUA_REGISTRYINDEX,ref);
+    lua_pushinteger(L,count ? count : 1);
+    a->in_binding=true;
+    if (lua_pcall(L,1,0,0)!=LUA_OK) {
+        const char *why=lua_tostring(L,-1);
+        error(a,why ? why : "The key's function failed.");
+        lua_pop(L,1);
+    }
+    a->in_binding=false;
+    if (a->reload_later) {
+        a->reload_later=false;
+        reload_map(a);
+    }
+}
+
+// Language servers -------------------------------------------------------------------------------
+
+// The server that handles a file, and the file's language, or -1. A file's language is the name
+// of its highlighting rules, or else its extension, so a server works without rules for it.
+static int server_for(App *a, const char *path, const char **language) {
+    if (!path) return -1;
+    const char *name=syntax_name(&a->map,path), *dot=strrchr(path,'.');
+    if (!name && dot && !strpbrk(dot,"/\\") && dot[1]) name=dot+1;
+    if (!name) return -1;
+    for (int i=0;i<a->map.server_count;i++)
+        for (int j=0;j<a->map.servers[i].language_count;j++)
+            if (!SDL_strcasecmp(a->map.servers[i].languages[j],name)) {
+                if (language) *language=a->map.servers[i].languages[j];
+                return i;
+            }
+    return -1;
+}
+
+// Start servers for open files, send them changes, and take in what they found.
+// True while changes wait to be sent, so the main loop keeps ticking.
+static bool language_servers(App *a) {
+    bool busy=false, changed=false;
+    for (int t=0;t<a->ws.count;t++)
+        for (int i=0;i<a->ws.pages[t].layout.count;i++) {
+            Panel *p=&a->ws.pages[t].panels[i];
+            const char *language;
+            int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,&language) : -1;
+            if (s<0) continue;
+            if (!a->servers[s]) a->servers[s]=lsp_start(&a->map.servers[s]);
+            if (a->servers[s]) lsp_sync(a->servers[s],p->path,language,&p->editor.doc,false);
+        }
+    for (int s=0;s<MAX_SERVERS;s++) {
+        Lsp *l=a->servers[s];
+        if (!l) continue;
+        lsp_forget_unseen(l);
+        changed|=lsp_poll(l);
+        busy|=lsp_busy(l);
+        const char *failure=lsp_failure(l);
+        if (failure && !a->reported[s]) {
+            a->reported[s]=true;
+            error(a,failure);
+            changed=true;
+        }
+    }
+    // Panes point at their file's errors; the server may have moved them.
+    for (int t=0;t<a->ws.count;t++)
+        for (int i=0;i<a->ws.pages[t].layout.count;i++) {
+            Panel *p=&a->ws.pages[t].panels[i];
+            int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,NULL) : -1;
+            p->diagnostics=s>=0 && a->servers[s] ? lsp_diagnostics(a->servers[s],p->path) : NULL;
+        }
+    if (changed) draw(&a->view);
+    return busy;
+}
+
+// The focused file's server, brought up to date, and the cursor's 0-based line and byte column.
+static Lsp *server_at_cursor(App *a, int *server, int *line, int *col) {
+    Panel *p=panel(a);
+    const char *language;
+    int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,&language) : -1;
+    if (s<0) { SDL_strlcpy(a->view.hint,"No language server for this file",sizeof a->view.hint); return NULL; }
+    Lsp *l=a->servers[s];
+    if (!l || lsp_failure(l)) { error(a,l ? lsp_failure(l) : "The language server is not running."); return NULL; }
+    // The server must see the latest text before it can answer about it.
+    const Document *d=&p->editor.doc;
+    lsp_sync(l,p->path,language,d,true);
+    size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
+    *line=0;
+    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) (*line)++;
+    *col=(int)(cursor-start);
+    *server=s;
+    return l;
+}
+
+// Alt+j / Alt+k: the next or previous error or warning in this file, going round at the ends.
+static void goto_problem(App *a, bool next) {
+    Panel *p=panel(a);
+    const FileDiagnostics *f=p->kind==PANEL_EDITOR ? p->diagnostics : NULL;
+    const Document *d=&p->editor.doc;
+    size_t cursor=p->editor.caret.cursor, start=line_start(d,cursor);
+    int line=0, col=(int)(cursor-start);
+    for (const char *c=d->bytes;(c=memchr(c,'\n',(size_t)(d->bytes+start-c)));c++) line++;
+    // Positions as one number, so "after the cursor" is a single comparison.
+    long here=(long)line*100000+col, best=-1, wrap=-1;
+    for (int i=0; f && i<f->count; i++) {
+        if (f->items[i].severity>2) continue;
+        long at=(long)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
+        bool ahead=next ? at>here : at<here;
+        bool closer=best<0 || (next ? at<best : at>best);
+        bool further=wrap<0 || (next ? at<wrap : at>wrap);
+        if (ahead && closer) best=at;
+        if (further) wrap=at;
+    }
+    if (best<0) best=wrap;
+    if (best<0) {
+        SDL_strlcpy(a->view.hint,"No errors or warnings",sizeof a->view.hint);
+        return;
+    }
+    p->editor.caret.cursor=offset_at(d,(int)(best/100000),(int)(best%100000));
+    normalize(&a->view.modal,&p->editor);
+}
+
+// After a save: bring the file's server up to date, then say it was saved.
+static void saved_file(App *a, Panel *p) {
+    const char *language;
+    int s=server_for(a,p->path,&language);
+    Lsp *l=s>=0 ? a->servers[s] : NULL;
+    if (!l || lsp_failure(l)) return;
+    lsp_sync(l,p->path,language,&p->editor.doc,true);
+    lsp_saved(l,p->path);
+}
+
+// gd: ask where the name under the cursor is defined.
+static void ask_definition(App *a) {
+    int s,line,col;
+    Lsp *l=server_at_cursor(a,&s,&line,&col);
+    if (!l) return;
+    if (!lsp_definition(l,panel(a)->path,line,col)) {
+        SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
+        return;
+    }
+    a->definition_from=panel(a);
+    a->definition_server=s;
+}
+
+// K: ask what the name under the cursor is, for a card beside it.
+static void ask_hover(App *a) {
+    int s,line,col;
+    Lsp *l=server_at_cursor(a,&s,&line,&col);
+    if (!l) return;
+    if (!lsp_hover(l,panel(a)->path,line,col)) {
+        SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
+        return;
+    }
+    a->hover_from=panel(a);
+    a->hover_server=s;
+}
+
+// Show the hover card, if the pane that asked is still in front.
+static void take_hover(App *a) {
+    if (!a->hover_from) return;
+    Lsp *l=a->servers[a->hover_server];
+    bool answered;
+    char *text=l ? lsp_take_hover(l,&answered) : NULL;
+    if (!l || !answered) return;
+    bool here=a->hover_from==panel(a);
+    a->hover_from=NULL;
+    SDL_free(a->view.hover);
+    a->view.hover=NULL;
+    if (!here) SDL_free(text);
+    else if (!text) SDL_strlcpy(a->view.hint,"Nothing to show here",sizeof a->view.hint);
+    else a->view.hover=text;
+}
+
+// The server answered: go there, if the same pane is still in front.
+static void take_definition(App *a) {
+    if (!a->definition_from) return;
+    Lsp *l=a->servers[a->definition_server];
+    bool found;
+    char path[1024];
+    int line,col;
+    if (!l || !lsp_take_definition(l,&found,path,sizeof path,&line,&col)) return;
+    Panel *p=a->definition_from;
+    a->definition_from=NULL;
+    if (p!=panel(a)) return;
+    if (!found) { SDL_strlcpy(a->view.hint,"No definition found",sizeof a->view.hint); return; }
+    push_jump(a,p->editor.caret.cursor);
+    if (!lsp_same_file(l,path,p->path)) {
+        if (!discard(a) || !open_target(a,path,OPEN_HERE)) return;
+        p=panel(a);
+    }
+    p->editor.caret.cursor=offset_at(&p->editor.doc,line,col);
+    normalize(&a->view.modal,&p->editor);
+}
+
 int main(int argc, char **argv) {
     App a = {0};
     a.ws.count=1;
@@ -1800,6 +2271,14 @@ int main(int argc, char **argv) {
     SDL_Event event;
     bool running=true;
     while (running && next_event(&a,&event)) {
+        if (lsp_event && event.type==lsp_event) {
+            // A server answered. Background work has taken it in; a definition may be waiting.
+            language_servers(&a);
+            take_definition(&a);
+            take_hover(&a);
+            draw(&a.view);
+            continue;
+        }
         if (picked_event && event.type==picked_event) {
             // Cancelling the picker closes ge, as nothing was chosen.
             char *path=event.user.data1;
@@ -1818,14 +2297,24 @@ int main(int argc, char **argv) {
             break;
         case SDL_EVENT_KEY_DOWN:
             a.view.notice[0]=a.view.hint[0]=0;
+            SDL_free(a.view.hover);
+            a.view.hover=NULL;
             a.view.moving=a.view.drop=0;
             key(&a,event.key);
             break;
         case SDL_EVENT_TEXT_INPUT:
             if (!(SDL_GetModState() & SDL_KMOD_LALT)) feed(&a,event.text.text,true);
             break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN: mouse_press(&a,event.button); break;
-        case SDL_EVENT_MOUSE_WHEEL: mouse_wheel(&a,event.wheel); break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            SDL_free(a.view.hover);
+            a.view.hover=NULL;
+            mouse_press(&a,event.button);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            SDL_free(a.view.hover);
+            a.view.hover=NULL;
+            mouse_wheel(&a,event.wheel);
+            break;
         case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_WINDOW_FOCUS_LOST:
             if (event.type==SDL_EVENT_MOUSE_BUTTON_UP && event.button.button!=a.pointer_button) break;
             a.pointer_button=0;
@@ -1859,6 +2348,9 @@ int main(int argc, char **argv) {
     }
     search_reset(&a.view.search);
     shell_destroy(&a.view.shell);
+    for (int i=0;i<MAX_SERVERS;i++) lsp_stop(a.servers[i]);
+    SDL_free(a.view.hover);
+    free_config(&a.map);
     for (int i=0;i<a.jump_count;i++) SDL_free(a.jumps[i].path);
     for (int i=0;i<MACROS;i++) clear_macro(&a.macros[i]);
     clear_macro(&a.change);

@@ -351,6 +351,7 @@ static void reveal(Terminal *t,int margin) {
 void terminal_browse(Terminal *t,bool on) {
     t->browsing=on;
     t->selected=false;
+    t->found_len=0;
     if (!on) {
         t->scroll=0;
         return;
@@ -410,6 +411,49 @@ static int first_text(Terminal *t,int line) {
     int length=line_length(t,line), col=0;
     while (col<length && char_at(t,line,col)==' ') col++;
     return col<length ? col : 0;
+}
+
+// Search everything the shell printed for query, starting just past the cursor and going round
+// at the ends. A lower-case query ignores case. A match moves the cursor there and shows it.
+bool terminal_find(Terminal *t,const char *query,bool back,int margin) {
+    uint32_t want[256];
+    int n=0;
+    bool fold=true;
+    for (const char *q=query; *q && n<256; ) {
+        uint32_t c=SDL_StepUTF8(&q,NULL);
+        if (c>='A' && c<='Z') fold=false;
+        want[n++]=c;
+    }
+    t->found_len=0;
+    if (!n) return false;
+    if (fold) for (int k=0;k<n;k++) if (want[k]<128) want[k]=(uint32_t)tolower((int)want[k]);
+    int lines=last_line(t)+1;
+    TermPos from=t->cursor;
+    for (int i=0;i<=lines;i++) {
+        int line=back ? ((from.line-i)%lines+lines)%lines : (from.line+i)%lines;
+        int length=line_length(t,line);
+        // On the cursor's own line, only what lies past the cursor counts, until the search comes round.
+        int lo=0, hi=length-n;
+        if (i==0) { if (back) hi=SDL_min(hi,from.col-1); else lo=from.col+1; }
+        if (i==lines) { if (back) lo=from.col; else hi=SDL_min(hi,from.col); }
+        for (int k=0;k<=hi-lo;k++) {
+            int col=back ? hi-k : lo+k, j=0;
+            while (j<n) {
+                uint32_t c=char_at(t,line,col+j);
+                if (fold && c<128) c=(uint32_t)tolower((int)c);
+                if (c!=want[j]) break;
+                j++;
+            }
+            if (j<n) continue;
+            t->cursor=t->found=(TermPos){line,col};
+            t->want=col;
+            t->found_len=n;
+            if (t->selected) t->end=t->cursor;
+            reveal(t,margin);
+            return true;
+        }
+    }
+    return false;
 }
 
 TermResult terminal_command(Terminal *t,Command cmd,unsigned count,int margin,bool center) {
@@ -482,6 +526,12 @@ TermResult terminal_command(Terminal *t,Command cmd,unsigned count,int margin,bo
         return TERM_DONE;
     case ENTER_INSERT: case APPEND: case INDENT_INSERT: case END_INSERT:
         terminal_browse(t,false);
+        return TERM_DONE;
+    // n repeats the last search in its direction; N goes the other way.
+    case FIND_NEXT: case FIND_PREV:
+        if (!*t->query) return TERM_NOT_FOUND;
+        for (int i=0;i<times;i++)
+            if (!terminal_find(t,t->query,(cmd==FIND_PREV)!=t->backward,margin)) return TERM_NOT_FOUND;
         return TERM_DONE;
     default: return TERM_IGNORED;
     }

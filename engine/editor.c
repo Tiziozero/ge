@@ -82,6 +82,7 @@ static bool apply(Editor *e, size_t first, size_t last, const char *text) {
     memcpy(d->bytes+first, text, n);
     d->length = length;
     d->dirty = true;
+    d->changes++;
     Pane *p=focused(e);
     if (p->cursor > last) p->cursor = p->cursor - (last-first) + n;
     else if (p->cursor >= first) p->cursor = first+n;
@@ -472,4 +473,16 @@ bool set_register(Editor *e, const char *text, bool linewise) {
     e->reg=copy;
     e->linewise=linewise;
     return true;
+}
+
+// The byte at a 0-based line and byte column, kept within the line.
+size_t offset_at(const Document *d, int line, int col) {
+    size_t at=0;
+    for (int i=0; i<line; i++) {
+        const char *next=memchr(d->bytes+at,'\n',d->length-at);
+        if (!next) break;
+        at=(size_t)(next-d->bytes)+1;
+    }
+    size_t end=line_end(d,at);
+    return col<0 ? at : at+(size_t)col<end ? at+(size_t)col : end;
 }

@@ -30,9 +30,13 @@ typedef struct {
     bool selected, whole; /* a selection exists; whole: it takes entire lines */
     TermPos cursor, anchor, end;
     int want;             /* the column up and down try to keep */
+    char query[256];      /* the last search, for n and N */
+    bool backward;        /* it went up (?), so n goes up too */
+    TermPos found;        /* the match on show, found_len characters long */
+    int found_len;
 } Terminal;
 
-typedef enum { TERM_IGNORED, TERM_DONE, TERM_COPIED, TERM_COPY_FAILED } TermResult;
+typedef enum { TERM_IGNORED, TERM_DONE, TERM_COPIED, TERM_COPY_FAILED, TERM_NOT_FOUND } TermResult;
 
 Terminal *terminal_open(int cols,int rows);
 void terminal_close(Terminal *t);
@@ -49,3 +53,4 @@ void terminal_browse(Terminal *t,bool on);
 TermResult terminal_command(Terminal *t,Command cmd,unsigned count,int margin,bool center);
 void terminal_wheel(Terminal *t,int lines,int margin);
 void terminal_point(Terminal *t,int row,int col,bool press);
+bool terminal_find(Terminal *t,const char *query,bool back,int margin);
