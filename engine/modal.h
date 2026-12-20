@@ -38,7 +38,8 @@ typedef struct {
     bool inner;     /* "i" was typed after change or yank, so a word comes next */
     bool overwrite; /* typing replaces text while in Insert */
     bool failed;    /* the last motion went nowhere, which ends a macro */
-    bool auto_indent; /* a new line starts with the indent of the one before */
+    bool auto_indent; /* new lines are indented by how many brackets are open there */
+    const struct Syntax *syntax; /* the file's rules, so brackets in strings and comments are skipped */
 } Modal;
 
 typedef enum {
@@ -64,8 +65,8 @@ typedef struct {
 // Highlighting rules for one language, defined with ge.syntax in Lua.
 enum { MAX_SYNTAXES=16, MAX_WORDS=1024 };
 typedef enum { WORD_KEYWORD, WORD_BUILTIN, WORD_CONSTANT, WORD_TYPE, WORD_DECLARE } WordKind;
-typedef struct { char text[24]; unsigned char kind; } Word;
-typedef struct {
+typedef struct { char text[24]; unsigned char kind, length; } Word;
+typedef struct Syntax {
     char name[24], extensions[8][12];
     int extension_count, first, count;  /* this language's words in Keymap.words */
     char line_comment[8], block_open[8], block_close[8], quotes[8], directive[4];
@@ -75,6 +76,9 @@ typedef struct {
     char word_chars[4]; /* characters names may also hold, such as - in CSS or $ in JavaScript */
     bool markup;        /* HTML: <tags> with attributes; quotes only count inside tags */
     bool properties;    /* CSS: a name followed by : inside { } is a property */
+    // The words are sorted by their first byte: those starting with byte c are
+    // words[first+letters[c]] up to words[first+letters[c+1]].
+    unsigned short letters[257];
 } Syntax;
 
 typedef struct {
@@ -86,9 +90,11 @@ typedef struct {
 } Binding;
 
 // A language server: the program to run and the languages (syntax names) it handles.
-enum { MAX_SERVERS=4 };
+// Each one is a single allocation: the lists and their strings follow the struct.
 typedef struct {
-    char name[24], args[8][128], languages[4][24];
+    char *name;
+    char **args;      /* the program, then its arguments */
+    char **languages;
     int arg_count, language_count;
 } LspServer;
 typedef struct {
@@ -98,7 +104,7 @@ typedef struct {
     bool borderless; /* no title bar or frame from the system */
     int scroll_margin;     /* lines kept between the cursor and the top or bottom edge */
     bool center_half_page; /* half-page moves put the cursor in the middle of the pane */
-    bool auto_indent;      /* a new line starts with the indent of the one before */
+    bool auto_indent;      /* new lines are indented by how many brackets are open there */
     bool readline_words;   /* terminal word keys: true for bash/zsh/fish, false for PowerShell */
     int scrollback;        /* terminal lines kept after they scroll off the top */
     char font[1024];
@@ -107,8 +113,8 @@ typedef struct {
     Syntax syntaxes[MAX_SYNTAXES];
     Word words[MAX_WORDS];
     int syntax_count, word_count;
-    LspServer servers[MAX_SERVERS];
-    int server_count;
+    LspServer **servers;   /* as many as init.lua registers */
+    int server_count, server_capacity;
     void *lua; /* the lua_State init.lua ran in, kept for the functions keys call */
 } Keymap;
 
@@ -120,5 +126,9 @@ void normalize(Modal *m, Editor *e);
 size_t word_at(const Document *d, size_t pos, size_t *end);
 size_t word_edge(const char *s, size_t length, size_t pos, bool back);
 int edit_line(char *text, size_t capacity, size_t *cursor, size_t *anchor, const char *typed, Command cmd);
-bool type_insert_text(Editor *e,const char *text,bool auto_indent,bool overwrite);
+// Type text in Insert. With auto_indent, a closing bracket typed at the start of a line moves the
+// line out to its bracket depth. syntax may be NULL; it says which brackets sit in strings or comments.
+bool type_insert_text(Editor *e,const char *text,const Syntax *syntax,bool auto_indent,bool overwrite);
+// How many ( [ { are open before pos, not counting any inside strings or comments.
+size_t bracket_depth(const Document *d,const Syntax *syntax,size_t pos);
 bool execute(Modal *m, Editor *e, Command cmd);

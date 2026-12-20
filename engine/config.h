@@ -12,6 +12,8 @@ bool load_config(Keymap *out, const char *source, size_t length,
 typedef const char *(*ApplySetting)(void *user, const char *name);
 void activate_settings(Keymap *map, ApplySetting apply, void *user);
 void free_config(Keymap *map);
+// The same language servers, in the same order, with the same commands and languages.
+bool same_servers(const Keymap *a,const Keymap *b);
 // The command an action name stands for, or NONE.
 const char *command_name(Command cmd);
 Command command_named(const char *name);

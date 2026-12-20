@@ -383,24 +383,56 @@ void history_step(Editor *e, bool redo, bool alternate) {
     e->doc.dirty=e->current!=e->saved;
 }
 
+// Whether a character starts at pos, as next_char and previous step: not inside a UTF-8 sequence,
+// nor on the \n of a \r\n pair.
+static bool char_start(const Document *d, size_t pos) {
+    unsigned char c=(unsigned char)d->bytes[pos];
+    return !continuation((char)c) && !(c=='\n' && pos && d->bytes[pos-1]=='\r');
+}
+
+// The first match at or after from and at or before last, or SIZE_MAX. memchr finds each
+// candidate first byte, which is far quicker than comparing at every position.
+static size_t match_forward(const Document *d, const char *query, size_t len, size_t from, size_t last) {
+    if (last>d->length-len) last=d->length-len;
+    while (from<=last) {
+        const char *hit=memchr(d->bytes+from,query[0],last-from+1);
+        if (!hit) return SIZE_MAX;
+        size_t pos=(size_t)(hit-d->bytes);
+        if (!memcmp(hit,query,len) && char_start(d,pos)) return pos;
+        from=pos+1;
+    }
+    return SIZE_MAX;
+}
+
+// The last match at or before from and at or after first, or SIZE_MAX.
+static size_t match_backward(const Document *d, const char *query, size_t len, size_t from, size_t first) {
+    if (from>d->length-len) from=d->length-len;
+    for (size_t pos=from; pos>=first && pos!=SIZE_MAX; pos--) {
+        if (d->bytes[pos]==query[0] && !memcmp(d->bytes+pos,query,len) && char_start(d,pos)) return pos;
+        if (!pos) break;
+    }
+    return SIZE_MAX;
+}
+
+// Search from the cursor, going round the end of the file and back to the cursor itself.
+// inclusive lets a match at the cursor count first.
 bool find_match(Editor *e, const char *query, bool reverse, bool inclusive) {
     size_t len=strlen(query);
     Document *d=&e->doc;
     if (!len || len>d->length) return false;
-    size_t pos=e->caret.cursor;
-    // Visit at most one full buffer, including a wrap back to the current match.
-    for (size_t visited=0; visited<=d->length; visited++) {
-        if (visited || !inclusive) {
-            if (reverse) pos=pos ? previous(d,pos) : d->length;
-            else pos=pos==d->length ? 0 : next_char(d,pos);
-        }
-        if (pos<=d->length-len && !memcmp(d->bytes+pos,query,len)) {
-            e->caret.cursor=pos;
-            return true;
-        }
-        if (pos==e->caret.cursor && (visited || !inclusive)) break;
+    size_t cursor=e->caret.cursor, found;
+    if (!reverse) {
+        size_t start=inclusive ? cursor : cursor==d->length ? 0 : next_char(d,cursor);
+        found=match_forward(d,query,len,start,d->length);
+        if (found==SIZE_MAX && start>0) found=match_forward(d,query,len,0,cursor<start-1 ? cursor : start-1);
+    } else {
+        size_t start=inclusive ? cursor : cursor ? previous(d,cursor) : d->length;
+        found=match_backward(d,query,len,start,0);
+        if (found==SIZE_MAX) found=match_backward(d,query,len,d->length,start<d->length ? start+1 : d->length);
     }
-    return false;
+    if (found==SIZE_MAX) return false;
+    e->caret.cursor=found;
+    return true;
 }
 
 void resize_pane(Tab *t, bool vertical, int pixels) {

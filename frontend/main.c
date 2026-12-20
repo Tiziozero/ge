@@ -18,6 +18,17 @@ typedef struct { char *path; int line, col; } Jump;
 typedef struct { char *text; bool printable; } Step;
 typedef struct { Step *steps; int count, capacity; } Macro;
 
+// A language server from init.lua and the questions waiting on it. Several servers can handle
+// the same file, as tailwindcss and html both do HTML: they all get the file, their errors are
+// shown together, and a definition or hover is asked of each of them.
+typedef struct {
+    Lsp *lsp;               /* started when a file it handles is open */
+    bool reported;          /* its failure has been shown once */
+    bool asked_definition;  /* waiting for its answer to the last gd */
+    bool asked_hover;       /* and to the last K */
+    char *hover;            /* its hover answer, kept until every server asked has answered */
+} ServerSlot;
+
 typedef struct {
     Workspace ws;
     Keymap map;
@@ -36,12 +47,10 @@ typedef struct {
     unsigned change_panel;   /* the id of the pane the current command started in */
     Edit *change_from;
     bool repeating, interface_key;
-    Lsp *servers[MAX_SERVERS]; /* started when a file one of them handles is open */
-    bool reported[MAX_SERVERS];  /* a failure has been shown once */
+    ServerSlot *servers;       /* one for each server in init.lua, in its order */
+    int server_slots;
     unsigned definition_from;  /* the id of the pane that asked for a definition, until it is answered */
-    int definition_server;
     unsigned hover_from;       /* the same for a hover card */
-    int hover_server;
     bool in_binding;           /* a key's Lua function is running */
     bool reload_later;         /* reload init.lua once that function returns */
     CommandHistory lua_history;
@@ -103,6 +112,7 @@ static bool poll_terminals(App *a) {
 
 // Returns true while something needs regular polling.
 static bool language_servers(App *a);
+static void reset_servers(App *a);
 static void lua_api(lua_State *L, void *user);
 static void act(App *a, Command cmd, const char *name, bool printable);
 static void run_binding(App *a, int ref);
@@ -271,7 +281,17 @@ static bool discard(App *a) {
     return answer==2 ? save(a,p->path) : answer==1;
 }
 
+static void drop_diagnostics(Panel *p) {
+    if (p->diagnostics) {
+        lsp_free_diagnostics(p->diagnostics);
+        SDL_free(p->diagnostics);
+    }
+    p->diagnostics=NULL;
+    p->diagnostics_key=0;
+}
+
 static void destroy_panel(Panel *p) {
+    drop_diagnostics(p);
     forget_highlight(p);
     if (p->kind==PANEL_EXPLORER) clear_explorer(&p->explorer);
     if (p->kind==PANEL_TERMINAL) terminal_close(p->terminal);
@@ -518,8 +538,10 @@ static bool reload_map(App *a) {
     // The old init.lua's functions go with it, and so does any popup they made.
     if (a->view.popup.kind==POPUP_LUA) popup_close(&a->view.popup);
     if (a->view.search.mode==COMMAND_PALETTE) search_reset(&a->view.search);
+    bool servers_changed=!a->servers || !same_servers(&a->map,&next);
     free_config(&a->map);
     a->map=next;
+    if (servers_changed) reset_servers(a);
     a->view.config_serial++;
     activate_settings(&a->map,apply_live_setting,a);
     set_tab_width(next.tab_width);
@@ -1906,7 +1928,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     if (scope!=S_FILE && !terminal_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
         (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
     if (cmd==NONE && printable && m->mode==INSERT) {
-        if (!type_insert_text(e,name,a->map.auto_indent,m->overwrite)) error(a,"Out of memory.");
+        if (!type_insert_text(e,name,syntax_for(&a->map,old->path),a->map.auto_indent,m->overwrite)) error(a,"Out of memory.");
         return;
     }
     if (cmd<COMMAND_LINE) {
@@ -1915,6 +1937,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
                                  (cmd>=MATCH_PAIR && cmd<=PARAGRAPH_DOWN));
         m->rows=visible_rows(&a->view,t->boxes[t->focus]);
         m->auto_indent=a->map.auto_indent;
+        m->syntax=syntax_for(&a->map,old->path);
         if (!execute(m,e,cmd)) error(a,"Out of memory.");
         if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) a->change_from=e->current;
         if (far && e->caret.cursor!=pos) push_jump(a,pos);
@@ -2800,20 +2823,74 @@ static void run_binding(App *a, int ref) {
 
 // Language servers -------------------------------------------------------------------------------
 
-// The server that handles a file, and the file's language, or -1. A file's language is the name
-// of its highlighting rules, or else its extension, so a server works without rules for it.
-static int server_for(App *a, const char *path, const char **language) {
-    if (!path) return -1;
+// A file's language is the name of its highlighting rules, or else its extension, so a server
+// works without rules for it. NULL when it has neither.
+static const char *file_language(App *a, const char *path) {
+    if (!path) return NULL;
     const char *name=syntax_name(&a->map,path), *dot=strrchr(path,'.');
     if (!name && dot && !strpbrk(dot,"/\\") && dot[1]) name=dot+1;
-    if (!name) return -1;
-    for (int i=0;i<a->map.server_count;i++)
-        for (int j=0;j<a->map.servers[i].language_count;j++)
-            if (!SDL_strcasecmp(a->map.servers[i].languages[j],name)) {
-                if (language) *language=a->map.servers[i].languages[j];
-                return i;
-            }
-    return -1;
+    return name;
+}
+
+// The language as server s names it, when s handles it; otherwise NULL.
+static const char *server_handles(App *a, int s, const char *language) {
+    const LspServer *server=a->map.servers[s];
+    for (int j=0; language && j<server->language_count; j++)
+        if (!SDL_strcasecmp(server->languages[j],language)) return server->languages[j];
+    return NULL;
+}
+
+// Stop every server and make one empty slot for each server init.lua now lists. Questions in
+// flight are dropped; panes notice their copies of the old errors are stale and let them go.
+static void reset_servers(App *a) {
+    for (int s=0; s<a->server_slots; s++) {
+        lsp_stop(a->servers[s].lsp);
+        SDL_free(a->servers[s].hover);
+    }
+    SDL_free(a->servers);
+    a->server_slots=0;
+    a->definition_from=a->hover_from=0;
+    a->servers=a->map.server_count ? SDL_calloc((size_t)a->map.server_count,sizeof *a->servers) : NULL;
+    if (a->servers) a->server_slots=a->map.server_count;
+    for (int t=0; t<a->ws.count; t++)
+        for (int i=0; i<a->ws.pages[t].layout.count; i++) drop_diagnostics(&a->ws.pages[t].panels[i]);
+}
+
+// Bring a pane's copy of its file's errors up to date with every server that handles the file.
+// The copy is rebuilt only when one of their lists has changed since it was made.
+static void refresh_diagnostics(App *a, Panel *p, const char *language) {
+    const FileDiagnostics *found[64];
+    int count=0, total=0;
+    unsigned long key=0;
+    for (int s=0; language && s<a->server_slots; s++) {
+        Lsp *l=a->servers[s].lsp;
+        const FileDiagnostics *f=l && server_handles(a,s,language) ? lsp_diagnostics(l,p->path) : NULL;
+        if (!f) continue;
+        // Mix in which server it was and its list's stamp; stamps never repeat.
+        key=(key^(unsigned long)(s+1))*1000003ul^f->stamp;
+        if (f->count && count<(int)SDL_arraysize(found)) {
+            found[count++]=f;
+            total+=f->count;
+        }
+    }
+    if (key==p->diagnostics_key && (key || !p->diagnostics)) return;
+    drop_diagnostics(p);
+    p->diagnostics_key=key;
+    if (!total) return;
+    FileDiagnostics *merged=SDL_calloc(1,sizeof *merged);
+    Diagnostic *items=merged ? SDL_calloc((size_t)total,sizeof *items) : NULL;
+    if (!items) { SDL_free(merged); return; }
+    merged->items=items;
+    for (int i=0; i<count; i++)
+        for (int j=0; j<found[i]->count; j++) {
+            Diagnostic item=found[i]->items[j];
+            if (!(item.message=SDL_strdup(item.message ? item.message : ""))) continue;
+            items[merged->count++]=item;
+            merged->errors+=item.severity==1;
+            merged->warnings+=item.severity==2;
+        }
+    p->diagnostics=merged;
+    a->redraw=true;
 }
 
 // Start servers for open files, send them changes, and take in what they found.
@@ -2823,52 +2900,70 @@ static bool language_servers(App *a) {
     for (int t=0;t<a->ws.count;t++)
         for (int i=0;i<a->ws.pages[t].layout.count;i++) {
             Panel *p=&a->ws.pages[t].panels[i];
-            const char *language;
-            int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,&language) : -1;
-            if (s<0) continue;
-            if (!a->servers[s]) a->servers[s]=lsp_start(&a->map.servers[s]);
-            if (a->servers[s]) lsp_sync(a->servers[s],p->path,language,&p->editor.doc,false);
+            const char *language=p->kind==PANEL_EDITOR ? file_language(a,p->path) : NULL;
+            for (int s=0; language && s<a->server_slots; s++) {
+                const char *named=server_handles(a,s,language);
+                if (!named) continue;
+                ServerSlot *slot=&a->servers[s];
+                if (!slot->lsp) slot->lsp=lsp_start(a->map.servers[s]);
+                if (slot->lsp) lsp_sync(slot->lsp,p->path,named,&p->editor.doc,false);
+            }
         }
-    for (int s=0;s<MAX_SERVERS;s++) {
-        Lsp *l=a->servers[s];
+    for (int s=0;s<a->server_slots;s++) {
+        ServerSlot *slot=&a->servers[s];
+        Lsp *l=slot->lsp;
         if (!l) continue;
         lsp_forget_unseen(l);
         changed|=lsp_poll(l);
         busy|=lsp_busy(l);
         const char *failure=lsp_failure(l);
-        if (failure && !a->reported[s]) {
-            a->reported[s]=true;
+        if (failure && !slot->reported) {
+            slot->reported=true;
             error(a,failure);
             changed=true;
         }
     }
-    // Panes point at their file's errors; the server may have moved them.
     for (int t=0;t<a->ws.count;t++)
         for (int i=0;i<a->ws.pages[t].layout.count;i++) {
             Panel *p=&a->ws.pages[t].panels[i];
-            int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,NULL) : -1;
-            p->diagnostics=s>=0 && a->servers[s] ? lsp_diagnostics(a->servers[s],p->path) : NULL;
+            refresh_diagnostics(a,p,p->kind==PANEL_EDITOR ? file_language(a,p->path) : NULL);
         }
     if (changed) a->redraw=true;
     return busy;
 }
 
-// The focused file's server, brought up to date, and the cursor's 0-based line and byte column.
-static Lsp *server_at_cursor(App *a, int *server, int *line, int *col) {
+// Ask every running server that handles the focused file. ask is lsp_definition or lsp_hover;
+// asked picks which flag in each slot to set. False, with a hint shown, when none could be asked.
+static bool ask_servers(App *a, bool (*ask)(Lsp *, const char *, int, int), bool definition) {
     Panel *p=panel(a);
-    const char *language;
-    int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,&language) : -1;
-    if (s<0) { SDL_strlcpy(a->view.hint,"No language server for this file",sizeof a->view.hint); return NULL; }
-    Lsp *l=a->servers[s];
-    if (!l || lsp_failure(l)) { error(a,l ? lsp_failure(l) : "The language server is not running."); return NULL; }
-    // The server must see the latest text before it can answer about it.
+    const char *language=p->kind==PANEL_EDITOR ? file_language(a,p->path) : NULL;
     const Document *d=&p->editor.doc;
-    lsp_sync(l,p->path,language,d,true);
     size_t cursor=p->editor.caret.cursor;
-    *line=line_of(d,cursor);
-    *col=(int)(cursor-line_start(d,cursor));
-    *server=s;
-    return l;
+    int line=line_of(d,cursor), col=(int)(cursor-line_start(d,cursor));
+    int handled=0, asked=0;
+    const char *failure=NULL;
+    for (int s=0; s<a->server_slots; s++) {
+        ServerSlot *slot=&a->servers[s];
+        const char *named=server_handles(a,s,language);
+        if (!named) continue;
+        handled++;
+        Lsp *l=slot->lsp;
+        if (!l || lsp_failure(l)) { if (l) failure=lsp_failure(l); continue; }
+        // The server must see the latest text before it can answer about it.
+        lsp_sync(l,p->path,named,d,true);
+        bool *flag=definition ? &slot->asked_definition : &slot->asked_hover;
+        *flag=ask(l,p->path,line,col);
+        if (!definition) {
+            SDL_free(slot->hover);
+            slot->hover=NULL;
+        }
+        asked+=*flag;
+    }
+    if (asked) return true;
+    if (!handled) SDL_strlcpy(a->view.hint,"No language server for this file",sizeof a->view.hint);
+    else if (failure) error(a,failure);
+    else SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
+    return false;
 }
 
 // Alt+j / Alt+k: the next or previous error or warning in this file, going round at the ends.
@@ -2879,10 +2974,10 @@ static void goto_problem(App *a, bool next) {
     size_t cursor=p->editor.caret.cursor;
     int line=line_of(d,cursor), col=(int)(cursor-line_start(d,cursor));
     // Positions as one number, so "after the cursor" is a single comparison.
-    long here=(long)line*100000+col, best=-1, wrap=-1;
+    long long here=(long long)line*100000+col, best=-1, wrap=-1;
     for (int i=0; f && i<f->count; i++) {
         if (f->items[i].severity>2) continue;
-        long at=(long)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
+        long long at=(long long)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
         bool ahead=next ? at>here : at<here;
         bool closer=best<0 || (next ? at<best : at>best);
         bool further=wrap<0 || (next ? at<wrap : at>wrap);
@@ -2898,73 +2993,92 @@ static void goto_problem(App *a, bool next) {
     normalize(&a->view.modal,&p->editor);
 }
 
-// After a save: bring the file's server up to date, then say it was saved.
+// After a save: bring the file's servers up to date, then tell them it was saved.
 static void saved_file(App *a, Panel *p) {
-    const char *language;
-    int s=server_for(a,p->path,&language);
-    Lsp *l=s>=0 ? a->servers[s] : NULL;
-    if (!l || lsp_failure(l)) return;
-    lsp_sync(l,p->path,language,&p->editor.doc,true);
-    lsp_saved(l,p->path);
+    const char *language=file_language(a,p->path);
+    for (int s=0; s<a->server_slots; s++) {
+        const char *named=server_handles(a,s,language);
+        Lsp *l=named ? a->servers[s].lsp : NULL;
+        if (!l || lsp_failure(l)) continue;
+        lsp_sync(l,p->path,named,&p->editor.doc,true);
+        lsp_saved(l,p->path);
+    }
 }
 
 // gd: ask where the name under the cursor is defined.
 static void ask_definition(App *a) {
-    int s,line,col;
-    Lsp *l=server_at_cursor(a,&s,&line,&col);
-    if (!l) return;
-    if (!lsp_definition(l,panel(a)->path,line,col)) {
-        SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
-        return;
-    }
-    a->definition_from=panel(a)->id;
-    a->definition_server=s;
+    if (ask_servers(a,lsp_definition,true)) a->definition_from=panel(a)->id;
 }
 
 // K: ask what the name under the cursor is, for a card beside it.
 static void ask_hover(App *a) {
-    int s,line,col;
-    Lsp *l=server_at_cursor(a,&s,&line,&col);
-    if (!l) return;
-    if (!lsp_hover(l,panel(a)->path,line,col)) {
-        SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
-        return;
-    }
-    a->hover_from=panel(a)->id;
-    a->hover_server=s;
+    if (ask_servers(a,lsp_hover,false)) a->hover_from=panel(a)->id;
 }
 
-// Show the hover card, if the pane that asked is still in front.
+// Show the hover card once every server asked has answered: their answers together, in the
+// order init.lua lists the servers. Only if the pane that asked is still in front.
 static void take_hover(App *a) {
     if (!a->hover_from) return;
-    Lsp *l=a->servers[a->hover_server];
-    bool answered;
-    char *text=l ? lsp_take_hover(l,&answered) : NULL;
-    if (!l || !answered) return;
+    bool waiting=false;
+    for (int s=0; s<a->server_slots; s++) {
+        ServerSlot *slot=&a->servers[s];
+        if (!slot->asked_hover) continue;
+        if (!slot->lsp || lsp_failure(slot->lsp)) { slot->asked_hover=false; continue; }
+        bool answered;
+        char *text=lsp_take_hover(slot->lsp,&answered);
+        if (!answered) { waiting=true; continue; }
+        slot->asked_hover=false;
+        SDL_free(slot->hover);
+        slot->hover=text;
+    }
+    if (waiting) return;
     bool here=a->hover_from==panel(a)->id;
     a->hover_from=0;
+    char *joined=NULL;
+    for (int s=0; s<a->server_slots; s++) {
+        ServerSlot *slot=&a->servers[s];
+        if (slot->hover && *slot->hover && here) {
+            char *next=NULL;
+            if (SDL_asprintf(&next,"%s%s%s",joined ? joined : "",joined ? "\n\n" : "",slot->hover)>=0) {
+                SDL_free(joined);
+                joined=next;
+            }
+        }
+        SDL_free(slot->hover);
+        slot->hover=NULL;
+    }
+    if (!here) { SDL_free(joined); return; }
     SDL_free(a->view.hover);
-    a->view.hover=NULL;
-    if (!here) SDL_free(text);
-    else if (!text) SDL_strlcpy(a->view.hint,"Nothing to show here",sizeof a->view.hint);
-    else a->view.hover=text;
+    a->view.hover=joined;
+    if (!joined) SDL_strlcpy(a->view.hint,"Nothing to show here",sizeof a->view.hint);
 }
 
-// The server answered: go there, if the same pane is still in front.
+// Go to the definition, if the same pane is still in front. Servers are tried in the order
+// init.lua lists them: the first that knows a definition wins, so a later one is waited for
+// only while every server before it has answered without one.
 static void take_definition(App *a) {
     if (!a->definition_from) return;
-    Lsp *l=a->servers[a->definition_server];
-    bool found;
+    bool found=false;
     char path[1024];
-    int line,col;
-    if (!l || !lsp_take_definition(l,&found,path,sizeof path,&line,&col)) return;
+    int line=0, col=0;
+    Lsp *from=NULL;
+    for (int s=0; s<a->server_slots && !found; s++) {
+        ServerSlot *slot=&a->servers[s];
+        if (!slot->asked_definition) continue;
+        if (!slot->lsp || lsp_failure(slot->lsp)) { slot->asked_definition=false; continue; }
+        if (!lsp_take_definition(slot->lsp,&found,path,sizeof path,&line,&col)) return;
+        slot->asked_definition=false;
+        from=slot->lsp;
+    }
+    // Answers still to come from later servers are no longer needed.
+    for (int s=0; s<a->server_slots; s++) a->servers[s].asked_definition=false;
     bool here=a->definition_from==panel(a)->id;
     a->definition_from=0;
     if (!here) return;
     Panel *p=panel(a);
     if (!found) { SDL_strlcpy(a->view.hint,"No definition found",sizeof a->view.hint); return; }
     push_jump(a,p->editor.caret.cursor);
-    if (!lsp_same_file(l,path,p->path)) {
+    if (!lsp_same_file(from,path,p->path)) {
         if (!discard(a) || !open_target(a,path,OPEN_HERE)) return;
         p=panel(a);
     }
@@ -3086,7 +3200,11 @@ int main(int argc, char **argv) {
     note_bookmarks(&a,NULL);
     bookmarks_free(&a.marks);
     shell_destroy(&a.view.shell);
-    for (int i=0;i<MAX_SERVERS;i++) lsp_stop(a.servers[i]);
+    for (int s=0;s<a.server_slots;s++) {
+        lsp_stop(a.servers[s].lsp);
+        SDL_free(a.servers[s].hover);
+    }
+    SDL_free(a.servers);
     SDL_free(a.view.hover);
     completion_close(&a.view.completion);
     history_clear(&a.lua_history);

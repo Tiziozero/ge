@@ -29,7 +29,7 @@ struct Lsp {
 #else
     SDL_Process *process;
 #endif
-    char name[24];
+    char name[64];
     SDL_Thread *reader;
     SDL_Mutex *lock;
     Message *first, *last;
@@ -161,20 +161,59 @@ static int convert_column(const char *text, size_t length, int line, int col, bo
 // The server process --------------------------------------------------------------------------
 
 #ifdef _WIN32
-static bool spawn(Lsp *l, const LspServer *server) {
-    wchar_t line[4096]=L"", arg[512];
-    for (int i=0; i<server->arg_count; i++) {
-        if (!MultiByteToWideChar(CP_UTF8,0,server->args[i],-1,arg,512)) return false;
-        bool quote=wcschr(arg,L' ')!=NULL;
-        if (wcslen(line)+wcslen(arg)+4>=4096) return false;
-        if (i) wcscat(line,L" ");
-        if (quote) wcscat(line,L"\"");
-        wcscat(line,arg);
-        if (quote) wcscat(line,L"\"");
+// One argument for a Windows command line, quoted as the C runtime reads it back: backslashes
+// count only before a quote.
+static void append_argument(wchar_t *out, size_t *n, const wchar_t *arg) {
+    bool quote=!*arg || wcspbrk(arg,L" \t\"")!=NULL;
+    if (!quote) {
+        size_t len=wcslen(arg);
+        wmemcpy(out+*n,arg,len);
+        *n+=len;
+        return;
     }
+    out[(*n)++]=L'"';
+    for (const wchar_t *c=arg; ; c++) {
+        size_t slashes=0;
+        while (*c==L'\\') { slashes++; c++; }
+        // Before a quote, or the closing quote, each backslash is doubled.
+        size_t copies=!*c ? 2*slashes : *c==L'"' ? 2*slashes+1 : slashes;
+        for (size_t i=0; i<copies; i++) out[(*n)++]=L'\\';
+        if (!*c) break;
+        out[(*n)++]=*c;
+    }
+    out[(*n)++]=L'"';
+}
+
+static bool spawn(Lsp *l, const LspServer *server) {
+    // Room for the worst case: every character a backslash or quote doubled, plus quotes and spaces.
+    size_t room=1;
+    wchar_t **wide=SDL_calloc((size_t)server->arg_count,sizeof *wide);
+    if (!wide) return false;
+    bool converted=true;
+    for (int i=0; i<server->arg_count && converted; i++) {
+        wide[i]=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",server->args[i],strlen(server->args[i])+1);
+        converted=wide[i]!=NULL;
+        if (converted) room+=2*wcslen(wide[i])+3;
+    }
+    wchar_t *line=converted ? SDL_malloc(room*sizeof *line) : NULL;
+    if (line) {
+        size_t n=0;
+        for (int i=0; i<server->arg_count; i++) {
+            if (i) line[n++]=L' ';
+            append_argument(line,&n,wide[i]);
+        }
+        line[n]=0;
+    }
+    for (int i=0; i<server->arg_count; i++) SDL_free(wide[i]);
+    SDL_free(wide);
+    if (!line) return SDL_SetError("Out of memory");
     SECURITY_ATTRIBUTES security={sizeof security,NULL,TRUE};
     HANDLE in_read=NULL, in_write=NULL, out_read=NULL, out_write=NULL;
-    if (!CreatePipe(&in_read,&in_write,&security,0) || !CreatePipe(&out_read,&out_write,&security,0)) return false;
+    if (!CreatePipe(&in_read,&in_write,&security,0) || !CreatePipe(&out_read,&out_write,&security,0)) {
+        if (in_read) { CloseHandle(in_read); CloseHandle(in_write); }
+        SDL_free(line);
+        return SDL_SetError("Windows error %lu",GetLastError());
+    }
     SetHandleInformation(in_write,HANDLE_FLAG_INHERIT,0);
     SetHandleInformation(out_read,HANDLE_FLAG_INHERIT,0);
     // The server's own log goes nowhere.
@@ -187,6 +226,7 @@ static bool spawn(Lsp *l, const LspServer *server) {
     start.hStdOutput=out_write;
     start.hStdError=nothing;
     bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,NULL,&start,&proc);
+    SDL_free(line);
     CloseHandle(in_read);
     CloseHandle(out_write);
     if (nothing!=INVALID_HANDLE_VALUE) CloseHandle(nothing);
@@ -231,11 +271,9 @@ static void close_server(Lsp *l) {
 }
 #else
 static bool spawn(Lsp *l, const LspServer *server) {
-    const char *args[9];
-    for (int i=0; i<server->arg_count; i++) args[i]=server->args[i];
-    args[server->arg_count]=NULL;
+    // server->args already ends in NULL, as the list SDL wants does.
     SDL_PropertiesID props=SDL_CreateProperties();
-    SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)args);
+    SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)server->args);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,SDL_PROCESS_STDIO_APP);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,SDL_PROCESS_STDIO_APP);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDERR_NUMBER,SDL_PROCESS_STDIO_NULL);
@@ -394,11 +432,15 @@ Lsp *lsp_start(const LspServer *server) {
     return l;
 }
 
-static void free_diagnostics(FileDiagnostics *f) {
+// Every change to any list of diagnostics gets a new number.
+static unsigned long last_stamp;
+
+void lsp_free_diagnostics(FileDiagnostics *f) {
     for (int i=0; i<f->count; i++) SDL_free(f->items[i].message);
     SDL_free(f->items);
     f->items=NULL;
     f->count=f->errors=f->warnings=0;
+    f->stamp=++last_stamp;
 }
 
 void lsp_stop(Lsp *l) {
@@ -422,7 +464,7 @@ void lsp_stop(Lsp *l) {
         SDL_free(l->files[i].text);
     }
     for (int i=0; i<l->diagnostic_count; i++) {
-        free_diagnostics(&l->diagnostics[i]);
+        lsp_free_diagnostics(&l->diagnostics[i]);
         SDL_free(l->diagnostics[i].path);
     }
     SDL_free(l->files);
@@ -484,7 +526,7 @@ static void take_diagnostics(Lsp *l, const cJSON *params) {
     path_from_uri(uri->valuestring,path,sizeof path);
     FileDiagnostics *f=diagnostics_for(l,path,true);
     if (!f) return;
-    free_diagnostics(f);
+    lsp_free_diagnostics(f);
     const Synced *file=l->utf16 ? synced(l,path) : NULL;
     int n=cJSON_GetArraySize(list);
     if (!n || !(f->items=SDL_calloc((size_t)n,sizeof *f->items))) return;
@@ -741,7 +783,7 @@ void lsp_forget_unseen(Lsp *l) {
             call(l,0,"textDocument/didClose",params);
         }
         FileDiagnostics *gone=diagnostics_for(l,f->path,false);
-        if (gone) free_diagnostics(gone);
+        if (gone) lsp_free_diagnostics(gone);
         SDL_free(f->path);
         SDL_free(f->text);
     }

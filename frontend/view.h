@@ -23,7 +23,8 @@ typedef struct {
     PanelKind kind;
     unsigned id;      /* never reused, so work that finishes later can tell if its pane is still there */
     char *path;
-    const FileDiagnostics *diagnostics; /* from a language server, refreshed every frame */
+    FileDiagnostics *diagnostics; /* the pane's own copy of what every server found in its file, or NULL */
+    unsigned long diagnostics_key; /* which versions of the servers' lists that copy was made from */
     Highlight *highlight; /* where highlighting and line numbers stood at points down the file */
     Editor editor;
     union { Explorer explorer; Terminal *terminal; ImageView image; };
@@ -81,5 +82,7 @@ int entry_at(const View *view, float x, float y);
 void pointer(View *view, float x, float y, bool press);
 Mode pane_mode(const View *v, const Panel *p);
 const char *syntax_name(const Keymap *keys, const char *path);
+// The highlighting rules for a file, chosen by its extension, or NULL.
+const Syntax *syntax_for(const Keymap *keys, const char *path);
 // Let go of what a pane kept for highlighting, as it closes.
 void forget_highlight(Panel *p);

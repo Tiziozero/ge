@@ -10,24 +10,13 @@
 #include <limits.h>
 #include <string.h>
 
+#ifndef _WIN32
+// Links are not followed, so a link to a parent folder cannot make the listing go round forever.
 static bool linked_path(const char *path) {
-#ifdef _WIN32
-    int chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,NULL,0);
-    if (!chars) return true;
-    wchar_t *wide=SDL_malloc((size_t)chars*sizeof *wide);
-    if (!wide) return true;
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,chars)) {
-        SDL_free(wide);
-        return true;
-    }
-    DWORD attrs=GetFileAttributesW(wide);
-    SDL_free(wide);
-    return attrs==INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
-#else
     struct stat info;
     return lstat(path,&info)!=0 || S_ISLNK(info.st_mode);
-#endif
 }
+#endif
 
 static bool stopped(Search *s) {
     return SDL_GetAtomicInt(&s->cancel) || SDL_GetAtomicInt(&s->count)>=RESULT_LIMIT;
@@ -149,10 +138,58 @@ static void add_file(Search *s, const char *path) {
     if (copy) s->files[s->file_count++]=copy;
 }
 
+static bool listing_stopped(const Listing *l) {
+    return SDL_GetAtomicInt(&l->s->stop_listing) || l->s->file_count>=500000;
+}
+
+// Folders more than 48 deep are not entered.
+static int folder_depth(const char *relative) {
+    int depth=0;
+    for (const char *p=relative; *p; p++) depth+=*p=='/';
+    return depth;
+}
+
+#ifdef _WIN32
+// One folder, relative to the current one with forward slashes and ending in one ("" for the
+// top). Each name arrives with its kind, so nothing more is asked of the disk per file.
+// Links and junctions (reparse points) are not followed.
+static void walk(Listing *l, const char *relative) {
+    char *pattern=NULL;
+    if (SDL_asprintf(&pattern,"%s*",*relative ? relative : "./")<0) return;
+    int chars=MultiByteToWideChar(CP_UTF8,0,pattern,-1,NULL,0);
+    wchar_t *wide=chars>0 ? SDL_malloc((size_t)chars*sizeof *wide) : NULL;
+    if (wide && !MultiByteToWideChar(CP_UTF8,0,pattern,-1,wide,chars)) { SDL_free(wide); wide=NULL; }
+    SDL_free(pattern);
+    if (!wide) return;
+    WIN32_FIND_DATAW found;
+    HANDLE search=FindFirstFileExW(wide,FindExInfoBasic,&found,FindExSearchNameMatch,NULL,FIND_FIRST_EX_LARGE_FETCH);
+    SDL_free(wide);
+    if (search==INVALID_HANDLE_VALUE) return;
+    do {
+        const wchar_t *n=found.cFileName;
+        if (!wcscmp(n,L".") || !wcscmp(n,L"..") || (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        char name[MAX_PATH*3];
+        if (!WideCharToMultiByte(CP_UTF8,0,n,-1,name,(int)sizeof name,NULL,NULL)) continue;
+        bool folder=(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)!=0;
+        char *path=NULL;
+        if (SDL_asprintf(&path,"%s%s",relative,name)<0) continue;
+        if (!ignored(l,path,name,folder)) {
+            if (!folder) add_file(l->s,path);
+            else if (folder_depth(path)<48) {
+                char *inside=NULL;
+                if (SDL_asprintf(&inside,"%s/",path)>=0) walk(l,inside);
+                SDL_free(inside);
+            }
+        }
+        SDL_free(path);
+    } while (!listing_stopped(l) && FindNextFileW(search,&found));
+    FindClose(search);
+}
+#else
 static SDL_EnumerationResult SDLCALL visit(void *user, const char *dir, const char *name) {
     Listing *l=user;
     Search *s=l->s;
-    if (SDL_GetAtomicInt(&s->stop_listing) || s->file_count>=500000) return SDL_ENUM_SUCCESS;
+    if (listing_stopped(l)) return SDL_ENUM_SUCCESS;
     if (!strcmp(name,".") || !strcmp(name,"..")) return SDL_ENUM_CONTINUE;
     char *path=NULL;
     if (SDL_asprintf(&path,"%s%s",dir,name)<0) return SDL_ENUM_CONTINUE;
@@ -165,15 +202,14 @@ static SDL_EnumerationResult SDLCALL visit(void *user, const char *dir, const ch
         bool folder=info.type==SDL_PATHTYPE_DIRECTORY;
         if (!ignored(l,relative,name,folder)) {
             if (folder) {
-                int depth=0;
-                for (char *p=relative; *p; p++) depth+=*p=='/';
-                if (depth<48) SDL_EnumerateDirectory(path,visit,l);
+                if (folder_depth(relative)<48) SDL_EnumerateDirectory(path,visit,l);
             } else if (info.type==SDL_PATHTYPE_FILE) add_file(s,relative);
         }
     }
     SDL_free(path);
     return SDL_GetAtomicInt(&s->stop_listing) ? SDL_ENUM_SUCCESS : SDL_ENUM_CONTINUE;
 }
+#endif
 
 static int SDLCALL compare_paths(const void *a, const void *b) {
     return SDL_strcasecmp(*(char *const *)a,*(char *const *)b);
@@ -185,7 +221,11 @@ static int SDLCALL list_files(void *user) {
     if (l) {
         l->s=s;
         l->rules_count=read_rules(l->rules);
+#ifdef _WIN32
+        walk(l,"");
+#else
         SDL_EnumerateDirectory(".",visit,l);
+#endif
         SDL_free(l);
         SDL_qsort(s->files,(size_t)s->file_count,sizeof *s->files,compare_paths);
     }

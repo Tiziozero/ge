@@ -25,16 +25,89 @@ void clear_explorer(Explorer *x) {
     *x=(Explorer){0};
 }
 
-static SDL_EnumerationResult SDLCALL collect(void *data, const char *dir, const char *name) {
-    Explorer *x=data;
-    if (!strcmp(name,".") || !strcmp(name,"..")) return SDL_ENUM_CONTINUE;
+void format_size(char *out, size_t n, Uint64 bytes) {
+    static const char *units[]={"B","KB","MB","GB","TB"};
+    double value=(double)bytes;
+    size_t unit=0;
+    while (value>=1000 && unit+1<SDL_arraysize(units)) { value/=1024; unit++; }
+    SDL_snprintf(out,n,unit && value<9.95 ? "%.1f %s" : "%.0f %s",value,units[unit]);
+}
+
+// This year's dates show the time instead of the year.
+static void format_date(char *out, size_t n, SDL_Time time, int this_year) {
+    static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    SDL_DateTime at;
+    *out=0;
+    if (!time || !SDL_TimeToDateTime(time,&at,true)) return;
+    if (at.year==this_year) SDL_snprintf(out,n,"%d %s %02d:%02d",at.day,months[at.month-1],at.hour,at.minute);
+    else SDL_snprintf(out,n,"%d %s %d",at.day,months[at.month-1],at.year);
+}
+
+static int current_year(void) {
+    SDL_Time now=0;
+    SDL_DateTime today;
+    return SDL_GetCurrentTime(&now) && SDL_TimeToDateTime(now,&today,true) ? today.year : 0;
+}
+
+// Takes ownership of name.
+static bool add_entry(Explorer *x, char *name, bool directory, Uint64 size, SDL_Time modified, int this_year) {
     if (x->total==x->capacity) {
-        int cap=x->capacity ? x->capacity*2 : 32;
-        Entry *entries=SDL_realloc(x->entries,cap*sizeof *entries);
-        if (!entries) return SDL_ENUM_FAILURE;
+        int cap=x->capacity ? x->capacity*2 : 64;
+        Entry *entries=SDL_realloc(x->entries,(size_t)cap*sizeof *entries);
+        if (!entries) { SDL_free(name); return false; }
         x->entries=entries;
         x->capacity=cap;
     }
+    Entry *e=&x->entries[x->total++];
+    *e=(Entry){.name=name,.directory=directory,.size=size,.modified=modified};
+    if (!directory) format_size(e->size_text,sizeof e->size_text,size);
+    format_date(e->date_text,sizeof e->date_text,modified,this_year);
+    return true;
+}
+
+#ifdef _WIN32
+static wchar_t *wide_path(const char *path);
+
+// One call to the system for each batch of names, which also brings their kind, size and date.
+// Asking for those a file at a time, as a portable listing must, costs a trip to the disk each.
+static bool list_directory(Explorer *x, const char *dir) {
+    char *pattern=NULL;
+    size_t n=strlen(dir);
+    bool slash=n && (dir[n-1]=='/' || dir[n-1]=='\\');
+    if (SDL_asprintf(&pattern,"%s%s*",dir,slash ? "" : "/")<0) return false;
+    wchar_t *wide=wide_path(pattern);
+    SDL_free(pattern);
+    if (!wide) return false;
+    WIN32_FIND_DATAW found;
+    HANDLE search=FindFirstFileExW(wide,FindExInfoBasic,&found,FindExSearchNameMatch,NULL,FIND_FIRST_EX_LARGE_FETCH);
+    SDL_free(wide);
+    if (search==INVALID_HANDLE_VALUE) {
+        DWORD code=GetLastError();
+        // An empty drive root has no entries at all, not even . and ..
+        return code==ERROR_FILE_NOT_FOUND ? true : SDL_SetError("Cannot open %s (Windows error %lu).",dir,(unsigned long)code);
+    }
+    int this_year=current_year();
+    bool ok=true;
+    do {
+        const wchar_t *n=found.cFileName;
+        if (!wcscmp(n,L".") || !wcscmp(n,L"..")) continue;
+        int bytes=WideCharToMultiByte(CP_UTF8,0,n,-1,NULL,0,NULL,NULL);
+        char *name=bytes>0 ? SDL_malloc((size_t)bytes) : NULL;
+        if (!name || !WideCharToMultiByte(CP_UTF8,0,n,-1,name,bytes,NULL,NULL)) { SDL_free(name); ok=false; break; }
+        bool directory=(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)!=0;
+        Uint64 size=directory ? 0 : ((Uint64)found.nFileSizeHigh<<32)|found.nFileSizeLow;
+        SDL_Time modified=SDL_TimeFromWindows(found.ftLastWriteTime.dwLowDateTime,found.ftLastWriteTime.dwHighDateTime);
+        if (!add_entry(x,name,directory,size,modified,this_year)) { ok=false; break; }
+    } while (FindNextFileW(search,&found));
+    FindClose(search);
+    return ok;
+}
+#else
+typedef struct { Explorer *x; int this_year; } Listing;
+
+static SDL_EnumerationResult SDLCALL collect(void *data, const char *dir, const char *name) {
+    Listing *list=data;
+    if (!strcmp(name,".") || !strcmp(name,"..")) return SDL_ENUM_CONTINUE;
     char *path=NULL;
     if (SDL_asprintf(&path,"%s%s",dir,name)<0) return SDL_ENUM_FAILURE;
     SDL_PathInfo info;
@@ -43,10 +116,17 @@ static SDL_EnumerationResult SDLCALL collect(void *data, const char *dir, const 
     SDL_free(path);
     char *copy=SDL_strdup(name);
     if (!copy) return SDL_ENUM_FAILURE;
-    x->entries[x->total++]=(Entry){.name=copy,.directory=info.type==SDL_PATHTYPE_DIRECTORY,
-                                   .size=info.size,.modified=info.modify_time};
+    bool directory=info.type==SDL_PATHTYPE_DIRECTORY;
+    if (!add_entry(list->x,copy,directory,directory ? 0 : info.size,info.modify_time,list->this_year))
+        return SDL_ENUM_FAILURE;
     return SDL_ENUM_CONTINUE;
 }
+
+static bool list_directory(Explorer *x, const char *dir) {
+    Listing list={x,current_year()};
+    return SDL_EnumerateDirectory(dir,collect,&list);
+}
+#endif
 
 static int compare_names(const void *left,const void *right) {
     const Entry *a=left,*b=right;
@@ -66,6 +146,13 @@ static int compare_sizes(const void *left,const void *right) {
     const Entry *a=left,*b=right;
     if (a->directory!=b->directory || a->directory || a->size==b->size) return compare_names(a,b);
     return a->size<b->size ? 1 : -1;
+}
+
+static void order_entries(Explorer *x) {
+    static int (*const orders[])(const void *,const void *)={
+        [SORT_NAME]=compare_names,[SORT_MODIFIED]=compare_modified,[SORT_SIZE]=compare_sizes
+    };
+    if (x->total) SDL_qsort(x->entries,(size_t)x->total,sizeof(Entry),orders[x->sort]);
 }
 
 Entry visible_entry(const Explorer *x,int index) {
@@ -149,17 +236,14 @@ bool browse(Explorer *x,const char *path) {
         SDL_free(full);
         if (made<0) return false;
     } else next.dir=SDL_GetCurrentDirectory();
-    if (!next.dir || !SDL_EnumerateDirectory(next.dir,collect,&next)) {
+    if (!next.dir || !list_directory(&next,next.dir)) {
         clear_explorer(&next);
         return false;
     }
     if (next.total) {
         next.visible=SDL_malloc(sizeof *next.visible*next.total);
         if (!next.visible) { clear_explorer(&next); return false; }
-        static int (*const orders[])(const void *,const void *)={
-            [SORT_NAME]=compare_names,[SORT_MODIFIED]=compare_modified,[SORT_SIZE]=compare_sizes
-        };
-        qsort(next.entries,next.total,sizeof(Entry),orders[next.sort]);
+        order_entries(&next);
     }
     bool refresh=x->dir && !strcmp(x->dir,next.dir);
     if (refresh) {
@@ -180,6 +264,16 @@ bool browse(Explorer *x,const char *path) {
     clear_explorer(x);
     *x=next;
     return true;
+}
+
+void sort_entries(Explorer *x) {
+    commit_range(x);
+    // Entries move, so the selection is found again by name.
+    char *selected=x->count ? SDL_strdup(visible_entry(x,x->selected).name) : NULL;
+    order_entries(x);
+    filter_entries(x,x->filter);
+    if (selected) select_name(x,selected);
+    SDL_free(selected);
 }
 
 static void select_index(Explorer *x,int index) {
@@ -231,7 +325,7 @@ char *explorer_action(Explorer *x,Command cmd,unsigned count,int rows) {
         break;
     case SORT_DIR:
         x->sort=(x->sort+1)%SORT_COUNT;
-        browse(x,x->dir);
+        sort_entries(x);
         break;
     case TOGGLE_HIDDEN:
         x->hide_dots=!x->hide_dots;
@@ -519,7 +613,7 @@ static bool remove_tree(FileJob *job,const char *path) {
     }
     // List first: deleting while a folder is being read can skip entries.
     Explorer list={0};
-    bool ok=SDL_EnumerateDirectory(path,collect,&list);
+    bool ok=list_directory(&list,path);
     for (int i=0;ok && i<list.total;i++) {
         char *child=NULL;
         ok=SDL_asprintf(&child,"%s/%s",path,list.entries[i].name)>=0 && remove_tree(job,child);
@@ -550,7 +644,7 @@ static bool copy_tree(FileJob *job,const char *from,const char *to) {
     if (kind==NODE_FOLDER) {
         if (!change_entry(ENTRY_FOLDER_CREATE,NULL,to)) return false;
         Explorer list={0};
-        ok=SDL_EnumerateDirectory(from,collect,&list);
+        ok=list_directory(&list,from);
         for (int i=0;ok && i<list.total;i++) {
             char *source=NULL, *dest=NULL;
             ok=SDL_asprintf(&source,"%s/%s",from,list.entries[i].name)>=0 &&

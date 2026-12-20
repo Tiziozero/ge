@@ -24,5 +24,8 @@ void text_cache_flush(TextCache *c, SDL_Renderer *r);
 // as TTF_RenderText_Blended_Wrapped does (0 breaks only at newlines).
 void text_cache_string(TextCache *c, SDL_Renderer *r, TTF_Font *font, int x, int y,
                        const char *text, size_t n, int wrap, SDL_Color color);
+// The width of a string as TTF_GetStringSize measures it, remembered like the strings themselves,
+// so the same label is not measured again every frame.
+int text_cache_width(TextCache *c, TTF_Font *font, const char *text, size_t n);
 // Call once a frame is presented: strings that stopped being drawn are let go.
 void text_cache_frame(TextCache *c);

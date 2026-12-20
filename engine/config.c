@@ -291,33 +291,110 @@ static void copy_field(lua_State *L,const char *key,char *out,size_t size) {
 //           line_comment=, block_comment={open, close}, strings=, escape=, directive=,
 //           long_strings={{open, close}, ...}, word_chars=, markup=, properties=}
 // ge.lsp{name=, command={program, arguments...}, languages={syntax names}}
+// Any number of servers, arguments and languages. Everything is checked before anything is
+// allocated, because a Lua error jumps straight out and would leak what was allocated so far.
+static const char *lsp_string(lua_State *L,int table,const char *key,int index) {
+    if (index) lua_rawgeti(L,table,index);
+    else lua_getfield(L,table,key);
+    size_t length=0;
+    const char *text=lua_type(L,-1)==LUA_TSTRING ? lua_tolstring(L,-1,&length) : NULL;
+    if (!text || !length || strlen(text)!=length)
+        luaL_error(L,index ? "lsp %s entries must be non-empty strings" : "lsp %s must be a non-empty string",key);
+    lua_pop(L,1); /* the table still holds it, so the text stays valid */
+    return text;
+}
+
+static int list_length(lua_State *L,int table,const char *key) {
+    lua_getfield(L,table,key);
+    if (!lua_istable(L,-1)) luaL_error(L,"lsp %s must be a list",key);
+    int n=(int)lua_rawlen(L,-1);
+    if (!n) luaL_error(L,"lsp %s needs at least one entry",key);
+    lua_pop(L,1);
+    return n;
+}
+
 static int set_lsp(lua_State *L) {
     Keymap *map=config(L);
     luaL_checktype(L,1,LUA_TTABLE);
-    if (map->server_count==MAX_SERVERS) return luaL_error(L,"too many language servers (maximum %d)",MAX_SERVERS);
-    LspServer server;
-    memset(&server,0,sizeof server);
-    lua_getfield(L,1,"name");
-    copy_field(L,"name",server.name,sizeof server.name);
-    lua_pop(L,1);
     static const char *const lists[]={"command","languages"};
+    int counts[2];
+    size_t bytes=sizeof(LspServer)+strlen(lsp_string(L,1,"name",0))+1;
     for (int list=0;list<2;list++) {
+        counts[list]=list_length(L,1,lists[list]);
         lua_getfield(L,1,lists[list]);
-        if (!lua_istable(L,-1)) return luaL_error(L,"lsp %s must be a list",lists[list]);
-        int limit=list ? 4 : 8, n=(int)lua_rawlen(L,-1);
-        if (!n || n>limit) return luaL_error(L,"lsp %s needs 1 to %d entries",lists[list],limit);
-        for (int i=1;i<=n;i++) {
-            lua_rawgeti(L,-1,i);
-            if (list) copy_field(L,"languages",server.languages[i-1],sizeof server.languages[0]);
-            else copy_field(L,"command",server.args[i-1],sizeof server.args[0]);
-            lua_pop(L,1);
+        for (int i=1;i<=counts[list];i++) bytes+=sizeof(char *)+strlen(lsp_string(L,-1,lists[list],i))+1;
+        lua_pop(L,1);
+        bytes+=sizeof(char *); /* each list ends in NULL, as process arguments do */
+    }
+    if (map->server_count==map->server_capacity) {
+        int capacity=map->server_capacity ? 2*map->server_capacity : 8;
+        LspServer **grown=realloc(map->servers,(size_t)capacity*sizeof *grown);
+        if (!grown) return luaL_error(L,"out of memory");
+        map->servers=grown;
+        map->server_capacity=capacity;
+    }
+    LspServer *server=malloc(bytes);
+    if (!server) return luaL_error(L,"out of memory");
+    char **slots=(char **)(server+1);
+    char *text=(char *)(slots+counts[0]+1+counts[1]+1);
+    server->args=slots;
+    server->languages=slots+counts[0]+1;
+    server->arg_count=counts[0];
+    server->language_count=counts[1];
+    const char *name=lsp_string(L,1,"name",0);
+    server->name=text;
+    text+=strlen(name)+1;
+    memcpy(server->name,name,strlen(name)+1);
+    for (int list=0;list<2;list++) {
+        char **out=list ? server->languages : server->args;
+        lua_getfield(L,1,lists[list]);
+        for (int i=1;i<=counts[list];i++) {
+            const char *item=lsp_string(L,-1,lists[list],i);
+            size_t n=strlen(item)+1;
+            memcpy(text,item,n);
+            out[i-1]=text;
+            text+=n;
         }
-        if (list) server.language_count=n;
-        else server.arg_count=n;
+        out[counts[list]]=NULL;
         lua_pop(L,1);
     }
     map->servers[map->server_count++]=server;
     return 0;
+}
+
+static void free_servers(Keymap *map) {
+    for (int i=0;i<map->server_count;i++) free(map->servers[i]);
+    free(map->servers);
+    map->servers=NULL;
+    map->server_count=map->server_capacity=0;
+}
+
+bool same_servers(const Keymap *a,const Keymap *b) {
+    if (a->server_count!=b->server_count) return false;
+    for (int i=0;i<a->server_count;i++) {
+        const LspServer *x=a->servers[i], *y=b->servers[i];
+        if (strcmp(x->name,y->name) || x->arg_count!=y->arg_count || x->language_count!=y->language_count)
+            return false;
+        for (int j=0;j<x->arg_count;j++) if (strcmp(x->args[j],y->args[j])) return false;
+        for (int j=0;j<x->language_count;j++) if (strcmp(x->languages[j],y->languages[j])) return false;
+    }
+    return true;
+}
+
+// Group a language's words by first byte, keeping their order within each group, so the
+// highlighter compares a name only with the words that start the same way.
+static void index_words(Syntax *s, Word *words) {
+    unsigned short counts[256]={0};
+    for (int i=0;i<s->count;i++) counts[(unsigned char)words[i].text[0]]++;
+    s->letters[0]=0;
+    for (int c=0;c<256;c++) s->letters[c+1]=(unsigned short)(s->letters[c]+counts[c]);
+    // An insertion sort is stable, and a language has at most a few hundred words.
+    for (int i=1;i<s->count;i++) {
+        Word w=words[i];
+        int j=i;
+        while (j>0 && (unsigned char)words[j-1].text[0]>(unsigned char)w.text[0]) { words[j]=words[j-1]; j--; }
+        words[j]=w;
+    }
 }
 
 static int set_syntax(lua_State *L) {
@@ -353,6 +430,7 @@ static int set_syntax(lua_State *L) {
                     Word *w=&map->words[map->word_count++];
                     memcpy(w->text,word,length+1);
                     w->kind=(unsigned char)list;
+                    w->length=(unsigned char)length;
                 }
                 lua_pop(L,1);
             }
@@ -398,6 +476,7 @@ static int set_syntax(lua_State *L) {
     for (int i=0;i<map->syntax_count;i++)
         if (!strcmp(map->syntaxes[i].name,s.name)) return luaL_error(L,"syntax '%s' is defined twice",s.name);
     s.count=map->word_count-s.first;
+    index_words(&s,map->words+s.first);
     map->syntaxes[map->syntax_count++]=s;
     return 0;
 }
@@ -522,10 +601,12 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
     const char *why=lua_tostring(L,-1);
     snprintf(message,capacity,"%s",why ? why : "init.lua raised a non-string error");
     lua_close(L);
+    free_servers(&load.map);
     return false;
 }
 
 void free_config(Keymap *map) {
+    free_servers(map);
     if (!map->lua) return;
     lua_rawgetp(map->lua,LUA_REGISTRYINDEX,&target_key);
     SettingsTarget *target=lua_touserdata(map->lua,-1);

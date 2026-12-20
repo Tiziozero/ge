@@ -295,37 +295,117 @@ static bool swap_case(Modal *m, Editor *e, size_t lo, size_t hi) {
 static const char indent_unit[]="    ";
 enum { INDENT_WIDTH=sizeof indent_unit-1 };
 
+static bool opener(char c) { return c=='{' || c=='(' || c=='['; }
 static bool closer(char c) { return c=='}' || c==')' || c==']'; }
 
-static size_t less_indent(size_t n) { return n>INDENT_WIDTH ? n-INDENT_WIDTH : 0; }
-
-// Leading closing brackets have already shifted their own line to the left.
-static size_t after_indent(const Document *d,size_t end) {
-    size_t at=indent_end(d,end), n=column(d,at);
-    while (at<end && closer(d->bytes[at])) at++;
-    for (;at<end;at++) {
-        char c=d->bytes[at];
-        if (c=='{' || c=='(' || c=='[') n+=INDENT_WIDTH;
-        else if (closer(c)) n=less_indent(n);
-    }
-    return n;
+static bool starts_with(const Document *d, size_t at, size_t end, const char *text) {
+    size_t n=strlen(text);
+    return n && end-at>=n && !memcmp(d->bytes+at,text,n);
 }
 
-bool type_insert_text(Editor *e,const char *text,bool auto_indent,bool overwrite) {
+// Find text at or after at, before end. Returns end when it is not there.
+static size_t find_text(const Document *d, size_t at, size_t end, const char *text) {
+    size_t n=strlen(text);
+    if (!n || at>end) return end;
+    while (end-at>=n) {
+        const char *hit=memchr(d->bytes+at,text[0],end-at-n+1);
+        if (!hit) break;
+        at=(size_t)(hit-d->bytes);
+        if (!memcmp(hit,text,n)) return at;
+        at++;
+    }
+    return end;
+}
+
+// The indent is a count: one level for each ( [ { opened and not yet closed before pos, never below
+// zero. Brackets inside strings and comments do not count, going by the file's highlighting rules.
+// HTML only treats quotes as strings inside tags, so there quotes are left alone and only
+// comments are skipped. Without rules every bracket counts.
+size_t bracket_depth(const Document *d, const Syntax *s, size_t pos) {
+    const char *b=d->bytes;
+    size_t depth=0, at=0;
+    if (pos>d->length) pos=d->length;
+    // The bytes that can start a bracket, string or comment. Every other byte is stepped over.
+    bool special[256]={0};
+    special['(']=special['[']=special['{']=special[')']=special[']']=special['}']=true;
+    if (s) {
+        special[(unsigned char)s->block_open[0]]=special[(unsigned char)s->line_comment[0]]=true;
+        for (int i=0;i<s->long_count;i++) special[(unsigned char)s->long_open[i][0]]=true;
+        for (const char *q=s->quotes; !s->markup && *q; q++) special[(unsigned char)*q]=true;
+        special[0]=false;
+    }
+    while (at<pos) {
+        while (at<pos && !special[(unsigned char)b[at]]) at++;
+        if (at==pos) break;
+        char c=b[at];
+        // Comments and strings come first: Lua's [[ opens a string, not two brackets.
+        if (s) {
+            if (*s->block_open && starts_with(d,at,pos,s->block_open)) {
+                size_t close=find_text(d,at+strlen(s->block_open),d->length,s->block_close);
+                if (close==d->length) return depth; /* the comment is still open at pos */
+                at=close+strlen(s->block_close);
+                continue;
+            }
+            if (*s->line_comment && starts_with(d,at,pos,s->line_comment)) {
+                const char *nl=memchr(b+at,'\n',pos-at);
+                if (!nl) return depth;
+                at=(size_t)(nl-b)+1;
+                continue;
+            }
+            bool long_string=false;
+            for (int i=0;i<s->long_count && !long_string;i++) {
+                if (!starts_with(d,at,pos,s->long_open[i])) continue;
+                size_t close=find_text(d,at+strlen(s->long_open[i]),d->length,s->long_close[i]);
+                if (close==d->length) return depth;
+                at=close+strlen(s->long_close[i]);
+                long_string=true;
+            }
+            if (long_string) continue;
+            if (!s->markup && c && strchr(s->quotes,c)) {
+                // Ordinary strings end at their quote or, left unfinished, at the end of the line.
+                at++;
+                while (at<pos && b[at]!=c && b[at]!='\n') at+=s->escape && b[at]==s->escape && at+1<pos ? 2 : 1;
+                if (at<pos && b[at]==c) at++;
+                continue;
+            }
+        }
+        if (opener(c)) depth++;
+        else if (closer(c) && depth) depth--;
+        at++;
+    }
+    return depth;
+}
+
+static size_t skip_spaces(const Document *d, size_t at, size_t end) {
+    while (at<end && (d->bytes[at]==' ' || d->bytes[at]=='\t')) at++;
+    return at;
+}
+
+static char *spaces(size_t n) {
+    char *text=malloc(n+1);
+    if (!text) return NULL;
+    memset(text,' ',n);
+    text[n]=0;
+    return text;
+}
+
+bool type_insert_text(Editor *e,const char *text,const Syntax *syntax,bool auto_indent,bool overwrite) {
     Document *d=&e->doc;
     size_t pos=focused(e)->cursor;
     size_t end=overwrite && pos<line_end(d,pos) ? next_char(d,pos) : pos;
     if (auto_indent && closer(*text)) {
-        size_t start=line_start(d,pos), indent=indent_end(d,pos), at=indent;
-        while (at<pos && closer(d->bytes[at])) at++;
-        if (at==pos && indent>start) {
-            size_t n=column(d,indent), i=0;
-            while (closer(text[i])) { n=less_indent(n); i++; }
-            size_t prefix=pos-indent, len=strlen(text);
+        // Only closers so far on this line: the line moves to the depth it will close to.
+        size_t start=line_start(d,pos), at=skip_spaces(d,start,pos), first=at, closers=0;
+        while (at<pos && closer(d->bytes[at])) { at++; closers++; }
+        for (size_t i=0; closer(text[i]); i++) closers++;
+        if (at==pos) {
+            size_t depth=bracket_depth(d,syntax,start);
+            size_t n=(depth>closers ? depth-closers : 0)*INDENT_WIDTH;
+            size_t prefix=pos-first, len=strlen(text);
             char *line=malloc(n+prefix+len+1);
             if (!line) return false;
             memset(line,' ',n);
-            memcpy(line+n,d->bytes+indent,prefix);
+            memcpy(line+n,d->bytes+first,prefix);
             memcpy(line+n+prefix,text,len+1);
             bool ok=replace(e,start,end,line);
             free(line);
@@ -333,6 +413,62 @@ bool type_insert_text(Editor *e,const char *text,bool auto_indent,bool overwrite
         }
     }
     return replace(e,pos,end,text);
+}
+
+// Return, o and O. The new line is indented one level for every bracket open where it starts.
+// Return between a bracket pair, as in {|}, puts the closer on a line of its own below.
+static bool open_line(Modal *m, Editor *e, Command cmd, size_t pos) {
+    Document *d=&e->doc;
+    Pane *p=focused(e);
+    bool above=cmd==ABOVE;
+    size_t start=line_start(d,pos), end=line_end(d,pos);
+    size_t at=above ? start : cmd==BELOW ? end : pos;
+    size_t from=at, to=at, n=0, outer=0;
+    bool pair=false;
+    if (m->auto_indent) {
+        size_t depth=bracket_depth(d,m->syntax,at);
+        if (cmd==NEWLINE) {
+            // A line of nothing but indent is left empty rather than keeping trailing spaces.
+            if (skip_spaces(d,start,pos)==pos && pos==end) from=start;
+            // The text carried down loses the spaces in front of it, and starts at its own depth.
+            to=skip_spaces(d,pos,end);
+            size_t closers=0;
+            for (size_t i=to; i<end && closer(d->bytes[i]); i++) closers++;
+            if (closers && pos>start && opener(d->bytes[pos-1])) {
+                pair=true;
+                outer=(depth>closers ? depth-closers : 0)*INDENT_WIDTH;
+            }
+            depth=depth>closers && !pair ? depth-closers : pair ? depth : 0;
+        }
+        n=depth*INDENT_WIDTH;
+    }
+    const char *nl=d->crlf ? "\r\n" : "\n";
+    size_t sep=strlen(nl);
+    char *indent=spaces(n), *rest=spaces(outer), *text=NULL;
+    if (indent && rest) {
+        size_t total=n+sep+(pair ? sep+outer : 0);
+        text=malloc(total+1);
+        if (text) {
+            char *out=text;
+            if (above) { memcpy(out,indent,n); out+=n; memcpy(out,nl,sep); out+=sep; }
+            else {
+                memcpy(out,nl,sep); out+=sep;
+                memcpy(out,indent,n); out+=n;
+                if (pair) { memcpy(out,nl,sep); out+=sep; memcpy(out,rest,outer); out+=outer; }
+            }
+            *out=0;
+        }
+    }
+    free(indent);
+    free(rest);
+    if (!text) return false;
+    bool ok=replace(e,from,to,text);
+    free(text);
+    if (!ok) return false;
+    if (cmd!=NEWLINE) m->mode=INSERT;
+    // The cursor goes to the end of the new line's indent.
+    p->cursor=from+(above ? n : sep+n);
+    return true;
 }
 
 static bool shift_indent(Modal *m, Editor *e, size_t start, size_t end, bool outward) {
@@ -648,46 +784,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         normalize(m,e);
         return true;
     }
-    if (cmd==BELOW || cmd==ABOVE || (cmd==NEWLINE && !visual)) {
-        bool above=cmd==ABOVE;
-        size_t start=line_start(d,pos), end=line_end(d,pos);
-        size_t at=above ? start : cmd==BELOW ? end : pos;
-        size_t from=at, to=at, n=0;
-        if (m->auto_indent) {
-            if (above) {
-                size_t first=indent_end(d,end);
-                n=column(d,first);
-                while (first<end && closer(d->bytes[first++])) n+=INDENT_WIDTH;
-            } else {
-                n=after_indent(d,at);
-                if (cmd==NEWLINE) {
-                    if (pos==end && indent_end(d,pos)==pos) from=start;
-                    // A closer moved onto the new line belongs one level further out.
-                    size_t first=pos;
-                    while (first<end && (d->bytes[first]==' ' || d->bytes[first]=='\t')) first++;
-                    if (first<end && closer(d->bytes[first])) {
-                        to=first;
-                        while (first<end && closer(d->bytes[first++])) n=less_indent(n);
-                    }
-                }
-            }
-        }
-        const char *nl=d->crlf ? "\r\n" : "\n";
-        size_t sep=strlen(nl);
-        char *text=malloc(n+sep+1);
-        if (!text) return false;
-        memset(text,' ',n+sep);
-        memcpy(text+(above ? n : 0),nl,sep);
-        text[n+sep]=0;
-        bool ok=replace(e,from,to,text);
-        free(text);
-        if (!ok) return false;
-        if (cmd!=NEWLINE) {
-            p->cursor=at+n+(above ? 0 : sep);
-            m->mode=INSERT;
-        }
-        return true;
-    }
+    if (cmd==BELOW || cmd==ABOVE || (cmd==NEWLINE && !visual)) return open_line(m,e,cmd,pos);
     if (cmd==PUT_AFTER || cmd==PUT_BEFORE) return put(m,e,cmd==PUT_AFTER,count);
     if (cmd==SELECT_CHAR || cmd==SELECT_LINE) {
         Mode target=cmd==SELECT_CHAR ? VISUAL : LINES;

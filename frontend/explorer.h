@@ -7,6 +7,7 @@ typedef struct {
     bool directory, marked;
     Uint64 size;
     SDL_Time modified;
+    char size_text[12], date_text[20]; /* as the explorer shows them, written once when listed */
 } Entry;
 typedef enum { SORT_NAME, SORT_MODIFIED, SORT_SIZE, SORT_COUNT } SortMode;
 typedef struct {
@@ -41,6 +42,10 @@ typedef struct {
 } FileJob;
 
 bool browse(Explorer *x, const char *path);
+// Sort again after x->sort changed, keeping the selection on the same entry. Nothing is reread.
+void sort_entries(Explorer *x);
+// A size as the explorer shows it, such as "4.2 MB".
+void format_size(char *out, size_t n, Uint64 bytes);
 void clear_explorer(Explorer *x);
 char *explorer_action(Explorer *x, Command cmd, unsigned count, int rows);
 void explorer_seek(Explorer *x, const char *target, bool back, unsigned count);

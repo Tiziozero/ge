@@ -31,7 +31,9 @@ ge.set("borderless", true)
 -- scroll_margin:    lines kept between the cursor and the top or bottom of a pane.
 --                   The page moves instead of the cursor once it gets this close (0 turns it off).
 -- center_half_page: half_down and half_up (Alt+d, Alt+u) leave the cursor in the middle of the pane.
--- auto_indent:      Return, o and O start the new line with the indent of the current one.
+-- auto_indent:      Return, o and O indent the new line 4 spaces for every ( [ { still open there
+--                   (brackets in strings and comments do not count). Typing a closing bracket at
+--                   the start of a line moves it out one level.
 ge.set("scroll_margin", 8)
 ge.set("center_half_page", true)
 ge.set("auto_indent", true)
@@ -73,6 +75,23 @@ require("syntax.odin")
 -- tells it how ge's files are built.
 ge.lsp { name = "clangd", command = { "clangd" }, languages = { "c" } }
 ge.lsp { name = "ols", command = { "ols-x86_64-pc-windows-msvc.exe" }, languages = { "odin" } }
+ge.lsp {
+    name = "html",
+    command = { "vscode-html-language-server.exe", "--stdio" },
+    languages = { "html" },
+}
+
+ge.lsp {
+    name = "ts_ls",
+    command = { "typescript-language-server.exe", "--stdio" },
+    languages = { "javascript", "typescript" },
+}
+
+ge.lsp {
+    name = "tailwindcss",
+    command = { "tailwindcss-language-server.exe", "--stdio" },
+    languages = { "html", "css", "javascript", "typescript" },
+}
 
 -- Background image. Give a folder instead of a file for a slideshow. Remove the -- to use it.
 -- Paths are relative to ge.exe unless they start from a drive, like "C:/Users/kleid/Pictures".

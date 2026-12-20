@@ -215,14 +215,13 @@ static TTF_Font *ui_font(View *v) {
     return v->ui_font ? v->ui_font : v->font;
 }
 
-static int span_width(TTF_Font *font, const char *text, size_t n) {
-    int width=0;
-    if (n) TTF_GetStringSize(font,text,n,&width,NULL);
-    return width;
+// Widths come from the text cache, which keeps them as long as the strings are in use.
+static int span_width(View *v, TTF_Font *font, const char *text, size_t n) {
+    return text_cache_width(v->text,font,text,n);
 }
 
-static int text_width(TTF_Font *font, const char *text) {
-    return span_width(font,text,strlen(text));
+static int text_width(View *v, TTF_Font *font, const char *text) {
+    return span_width(v,font,text,strlen(text));
 }
 
 static void ui_label(View *v, int x, Rect row, const char *text, unsigned color) {
@@ -251,7 +250,7 @@ typedef struct {
     int depth;          /* CSS { } nesting */
 } Lexer;
 
-static const Syntax *syntax_for(const Keymap *keys, const char *path) {
+const Syntax *syntax_for(const Keymap *keys, const char *path) {
     const char *dot=path ? strrchr(path,'.') : NULL;
     if (!keys || !dot || strpbrk(dot,"/\\")) return NULL;
     for (int i=0;i<keys->syntax_count;i++)
@@ -277,6 +276,19 @@ static bool starts(const char *bytes, size_t at, size_t end, const char *text) {
     return n && end-at>=n && !memcmp(bytes+at,text,n);
 }
 
+// Where text next starts, at or after at; end when it does not before end.
+static size_t find_in_line(const char *b, size_t at, size_t end, const char *text) {
+    size_t n=strlen(text);
+    while (n && at<end && end-at>=n) {
+        const char *hit=memchr(b+at,text[0],end-at-n+1);
+        if (!hit) break;
+        at=(size_t)(hit-b);
+        if (!memcmp(hit,text,n)) return at;
+        at++;
+    }
+    return end;
+}
+
 static size_t skip_blanks(const char *b, size_t at, size_t end) {
     while (at<end && (b[at]==' ' || b[at]=='\t')) at++;
     return at;
@@ -287,7 +299,7 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
     const Syntax *s=lx->syntax;
     size_t at=*pos;
     if (lx->state==1) {
-        while (at<end && !starts(b,at,end,s->block_close)) at++;
+        at=find_in_line(b,at,end,s->block_close);
         if (at<end) { at+=strlen(s->block_close); lx->state=0; }
         *pos=at;
         return THEME_SUBTLE;
@@ -305,7 +317,7 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
         return THEME_GOLD;
     }
     if (lx->state==3) {
-        while (at<end && !starts(b,at,end,lx->close)) at++;
+        at=find_in_line(b,at,end,lx->close);
         if (at<end) { at+=strlen(lx->close); lx->state=0; }
         *pos=at;
         return THEME_GOLD;
@@ -390,9 +402,11 @@ static ThemeRole lex(Lexer *lx, const char *b, size_t *pos, size_t end) {
         while (at<end && name_char(s,(unsigned char)b[at],false)) at++;
         *pos=at;
         size_t n=at-start;
-        const Word *w=lx->keys->words+s->first;
-        for (int i=0;i<s->count;i++,w++) {
-            if (w->text[0]!=b[start] || strlen(w->text)!=n || memcmp(w->text,b+start,n)) continue;
+        const Word *words=lx->keys->words+s->first;
+        unsigned char lead=(unsigned char)b[start];
+        for (int i=s->letters[lead];i<s->letters[lead+1];i++) {
+            const Word *w=&words[i];
+            if (w->length!=n || memcmp(w->text,b+start,n)) continue;
             static const ThemeRole roles[]={THEME_IRIS,THEME_IRIS,THEME_ROSE,THEME_FOAM,THEME_IRIS};
             lx->declare=w->kind==WORD_DECLARE;
             return roles[w->kind];
@@ -639,7 +653,7 @@ static void prompt(View *v, int w, int h) {
     else SDL_snprintf(status,sizeof status,"Exit %d",s->status);
     unsigned accent=tint(v,s->editing ? THEME_ROSE : s->process || !s->status ? THEME_FOAM : THEME_LOVE);
     ui_label(v,header.x,header,status,accent);
-    int x=header.x+text_width(ui_font(v),status)+PAD;
+    int x=header.x+text_width(v,ui_font(v),status)+PAD;
     size_t skip=0, len=strlen(s->command), cursor=SDL_min(s->cursor,len);
     if (s->editing) {
         // Scroll the line only as far as needed to keep the cursor in view.
@@ -650,7 +664,7 @@ static void prompt(View *v, int w, int h) {
     int y=header.y+(header.h-TTF_GetFontHeight(v->font))/2;
     label(v,x,y,s->command+skip,len-skip,tint(v,THEME_TEXT));
     if (s->editing) {
-        int caret=x+span_width(v->font,s->command+skip,cursor-skip);
+        int caret=x+span_width(v,v->font,s->command+skip,cursor-skip);
         fill(v,(Rect){caret,y,2,TTF_GetFontHeight(v->font)},accent);
     }
     SDL_SetRenderClipRect(v->renderer,NULL);
@@ -666,7 +680,7 @@ static int marked_text(View *v, TTF_Font *font, int x, int y, const char *text, 
         // Keep multi-byte characters whole.
         while (end<n && (text[end]&0xc0)==0x80) end++;
         text_at(v,font,x,y,text+start,end-start,marked[start] ? accent : color);
-        x+=span_width(font,text+start,end-start);
+        x+=span_width(v,font,text+start,end-start);
         start=end;
     }
     return x;
@@ -681,8 +695,8 @@ static Rect query_card(View *v, int w, int rows, int row_height, const char *pre
     Rect header={box.x+PAD,box.y,box.w-2*PAD,v->bar};
     card(v,box,veil(v,9),border_color(v));
     TTF_Font *font=ui_font(v);
-    int left=header.x+text_width(font,prefix)+PAD;
-    int status_x=header.x+header.w-text_width(font,status);
+    int left=header.x+text_width(v,font,prefix)+PAD;
+    int status_x=header.x+header.w-text_width(v,font,status);
     if (status_x-left<5*v->cell) status_x=header.x+header.w, status="";
     ui_label(v,header.x,header,prefix,tint(v,THEME_ROSE));
     ui_label(v,status_x,header,status,tint(v,THEME_SUBTLE));
@@ -691,9 +705,9 @@ static Rect query_card(View *v, int w, int rows, int row_height, const char *pre
     Rect input={field.x+6,field.y+1,field.w-12,field.h-2};
     clip_to(v,input);
     int line=TTF_GetFontHeight(v->font);
-    int caret=span_width(v->font,text,cursor), mark=span_width(v->font,text,anchor);
+    int caret=span_width(v,v->font,text,cursor), mark=span_width(v,v->font,text,anchor);
     // Long text stays right-aligned until the caret would leave the field.
-    int x=SDL_min(input.x,input.x+input.w-text_width(v->font,text)-2);
+    int x=SDL_min(input.x,input.x+input.w-text_width(v,v->font,text)-2);
     x=SDL_max(x,input.x-caret);
     int y=field.y+(field.h-line)/2;
     fill(v,(Rect){x+SDL_min(caret,mark),y,SDL_abs(caret-mark),line},tint(v,THEME_SELECTION));
@@ -748,7 +762,7 @@ static void draw_search(View *v, int w, int h) {
             char number[16];
             SDL_snprintf(number,sizeof number,":%d",row->line);
             text_at(v,font,x,y,number,strlen(number),text);
-            x+=text_width(font,number)+PAD;
+            x+=text_width(v,font,number)+PAD;
             bool hit[sizeof row->excerpt]={0};
             for (int j=row->mark;j<row->mark+row->mark_len;j++) hit[j]=true;
             x=marked_text(v,font,x,y,row->excerpt,strlen(row->excerpt),hit,subtle,rose);
@@ -783,7 +797,7 @@ static void draw_popup(View *v, int w, int h) {
     unsigned subtle=tint(v,THEME_SUBTLE), text=tint(v,THEME_TEXT), rose=tint(v,THEME_ROSE);
     char status[32]="";
     if (p->count>1) SDL_snprintf(status,sizeof status,"%d / %d",p->selected+1,p->count);
-    int status_x=header.x+header.w-text_width(font,status);
+    int status_x=header.x+header.w-text_width(v,font,status);
     clip_to(v,(Rect){header.x,header.y,SDL_max(0,status_x-header.x-PAD),header.h});
     ui_label(v,header.x,header,p->title,rose);
     SDL_SetRenderClipRect(v->renderer,NULL);
@@ -797,7 +811,7 @@ static void draw_popup(View *v, int w, int h) {
     // Numbers line up in a column as wide as the largest one.
     char widest[16];
     SDL_snprintf(widest,sizeof widest,"%d",p->count);
-    int number_width=p->numbered ? text_width(font,widest)+PAD : 0;
+    int number_width=p->numbered ? text_width(v,font,widest)+PAD : 0;
     for (int i=p->top; i<p->top+rows; i++, result.y+=row_height) {
         const PopupRow *row=&p->rows[i];
         if (i==p->selected) rounded(v,result,6,veil(v,20));
@@ -807,11 +821,11 @@ static void draw_popup(View *v, int w, int h) {
             char number[16];
             SDL_snprintf(number,sizeof number,"%d",i+1);
             // The first nine have keys of their own, so their numbers stand out.
-            ui_label(v,x+number_width-PAD-text_width(font,number),result,number,i<9 ? rose : subtle);
+            ui_label(v,x+number_width-PAD-text_width(v,font,number),result,number,i<9 ? rose : subtle);
             x+=number_width;
         }
         ui_label(v,x,result,row->text,text);
-        if (row->detail) ui_label(v,x+text_width(font,row->text)+PAD,result,row->detail,subtle);
+        if (row->detail) ui_label(v,x+text_width(v,font,row->text)+PAD,result,row->detail,subtle);
         SDL_SetRenderClipRect(v->renderer,NULL);
     }
 }
@@ -834,7 +848,7 @@ static void draw_hover(View *v, int w, int h) {
         }
         starts[rows]=line;
         lengths[rows]=n;
-        widest=SDL_max(widest,span_width(v->font,line,n));
+        widest=SDL_max(widest,span_width(v,v->font,line,n));
         rows++;
         line+=n+(line[n]=='\n');
     }
@@ -868,7 +882,7 @@ static void draw_completion(View *v, int w, int h) {
     if (c->selected<c->top) c->top=c->selected;
     if (c->selected>=c->top+rows) c->top=c->selected-rows+1;
     int widest=0;
-    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v->font,c->words[i]));
+    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v,v->font,c->words[i]));
     int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD,w-2*MARGIN);
     Rect box={SDL_clamp(v->caret_x-typed_columns*v->cell-PAD,MARGIN,SDL_max(MARGIN,w-MARGIN-width)),
               v->caret_y+v->height+2,width,rows*v->height+PAD};
@@ -880,7 +894,7 @@ static void draw_completion(View *v, int w, int h) {
         if (i==c->selected) rounded(v,(Rect){box.x+4,y-2,box.w-8,v->height},6,veil(v,20));
         const char *word=c->words[i];
         label(v,x,y,word,typed,tint(v,THEME_ROSE));
-        label(v,x+span_width(v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
+        label(v,x+span_width(v,v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
     }
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
@@ -1008,35 +1022,16 @@ int explorer_rows(View *v, Rect box) {
 static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color) {
     TTF_Font *font=ui_font(v);
     if (limit<=0) return;
-    if (text_width(font,text)<=limit) { ui_label(v,x,row,text,color); return; }
+    if (text_width(v,font,text)<=limit) { ui_label(v,x,row,text,color); return; }
     int measured=0;
     size_t shown=0;
-    TTF_MeasureString(font,text,strlen(text),SDL_max(1,limit-text_width(font,"…")),&measured,&shown);
+    TTF_MeasureString(font,text,strlen(text),SDL_max(1,limit-text_width(v,font,"…")),&measured,&shown);
     text_at(v,font,x,row.y+(row.h-TTF_GetFontHeight(font))/2,text,shown,color);
     ui_label(v,x+measured,row,"…",color);
 }
 
 static void right_label(View *v, int right, Rect row, const char *text, unsigned color) {
-    ui_label(v,right-text_width(ui_font(v),text),row,text,color);
-}
-
-static void size_text(char *out, size_t n, Uint64 bytes) {
-    static const char *units[]={"B","KB","MB","GB","TB"};
-    double value=(double)bytes;
-    size_t unit=0;
-    while (value>=1000 && unit+1<SDL_arraysize(units)) { value/=1024; unit++; }
-    SDL_snprintf(out,n,unit && value<9.95 ? "%.1f %s" : "%.0f %s",value,units[unit]);
-}
-
-static void date_text(char *out, size_t n, SDL_Time time) {
-    static const char *months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
-    SDL_DateTime at, now;
-    SDL_Time current=0;
-    *out=0;
-    if (!time || !SDL_TimeToDateTime(time,&at,true)) return;
-    bool recent=SDL_GetCurrentTime(&current) && SDL_TimeToDateTime(current,&now,true) && now.year==at.year;
-    if (recent) SDL_snprintf(out,n,"%d %s %02d:%02d",at.day,months[at.month-1],at.hour,at.minute);
-    else SDL_snprintf(out,n,"%d %s %d",at.day,months[at.month-1],at.year);
+    ui_label(v,right-text_width(v,ui_font(v),text),row,text,color);
 }
 
 static ThemeRole file_role(const char *name) {
@@ -1076,7 +1071,7 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
     if (!dir->count)
         ui_label(v,x,row,!dir->total ? "Empty folder" : *query ? "No matches" : "Only hidden files here",subtle);
 
-    int size_width=text_width(font,"999 MB"), date_width=text_width(font,"30 Mmm 00:00");
+    int size_width=text_width(v,font,"999 MB"), date_width=text_width(v,font,"30 Mmm 00:00");
     bool sizes=content.w>=22+size_width+14*v->cell;
     bool dates=content.w>=22+size_width+date_width+20*v->cell;
     int size_right=right-(dates ? date_width+2*PAD : 0);
@@ -1104,15 +1099,8 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
             fill(v,(Rect){x+2,iy+11,9,1},ink);
         }
         ellipsized(v,x+22,row,name_right-x-22,item.name,mix(text,back,fade));
-        char detail[32];
-        if (sizes && !item.directory) {
-            size_text(detail,sizeof detail,item.size);
-            right_label(v,size_right,row,detail,mix(subtle,back,fade));
-        }
-        if (dates) {
-            date_text(detail,sizeof detail,item.modified);
-            right_label(v,right,row,detail,mix(subtle,back,fade));
-        }
+        if (sizes && !item.directory) right_label(v,size_right,row,item.size_text,mix(subtle,back,fade));
+        if (dates && *item.date_text) right_label(v,right,row,item.date_text,mix(subtle,back,fade));
     }
     if (dir->count>rows) {
         int track=rows*height, thumb=SDL_max(16,track*rows/dir->count);
@@ -1152,7 +1140,7 @@ static void draw_title(View *v, Panel *panel, Rect row, bool active) {
     const char *name=panel_name(panel);
     bool dirty=panel->kind==PANEL_EDITOR && panel->editor.doc.dirty;
     int room=row.w-2*PANE_PAD-(dirty ? 14 : 0);
-    int width=SDL_min(text_width(font,name),room);
+    int width=SDL_min(text_width(v,font,name),room);
     int x=row.x+(row.w-width+(dirty ? 14 : 0))/2;
     unsigned color=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),active ? 64 : 32);
     if (dirty) rounded(v,(Rect){x-14,row.y+(row.h-6)/2+1,6,6},3,veil(v,62));
@@ -1173,7 +1161,7 @@ static void draw_tabs(View *v, int w) {
         for (int j=0;j<page->layout.count;j++)
             if (page->panels[j].kind==PANEL_EDITOR && page->panels[j].editor.doc.dirty) dirty[i]=true;
         names[i]=panel_name(&page->panels[page->layout.focus]);
-        preferred[i]=SDL_clamp(text_width(font,names[i])+40+(dirty[i] ? 14 : 0),84,210)-min_width;
+        preferred[i]=SDL_clamp(text_width(v,font,names[i])+40+(dirty[i] ? 14 : 0),84,210)-min_width;
         total+=preferred[i];
     }
     int x=left;
@@ -1192,9 +1180,9 @@ static void draw_tabs(View *v, int w) {
         char number[4];
         SDL_snprintf(number,sizeof number,"%d",i+1);
         // Crowded tabs fall back to their number.
-        const char *name=room<text_width(font,"M")*3 ? number : names[i];
+        const char *name=room<text_width(v,font,"M")*3 ? number : names[i];
         if (name==number) { dot=0; room=tab.w; }
-        int shown=SDL_min(text_width(font,name),room);
+        int shown=SDL_min(text_width(v,font,name),room);
         int start=tab.x+(tab.w-shown+dot)/2;
         if (dot) rounded(v,(Rect){start-14,(tab.h-6)/2+1,6,6},3,veil(v,62));
         ellipsized(v,start,tab,room,name,color);
@@ -1229,7 +1217,7 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     unsigned accent=tint(v,role);
     TTF_Font *font=ui_font(v);
     int height=SDL_min(v->bar-8,TTF_GetFontHeight(font)+8);
-    Rect chip={PAD-4,h-v->bar+(v->bar-height)/2,text_width(font,mode)+18,height};
+    Rect chip={PAD-4,h-v->bar+(v->bar-height)/2,text_width(v,font,mode)+18,height};
     ui_label(v,chip.x+4,chip,mode,mix(tint(v,THEME_BASE),accent,56));
     char count[16]="", pending[80];
     char recording[24]="";
@@ -1273,28 +1261,28 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
                           orders[dir->sort],dir->hide_dots ? ", dot files hidden" : "");
     }
     right_label(v,right,chip,info,subtle);
-    right-=text_width(font,info)+2*PAD;
+    right-=text_width(v,font,info)+2*PAD;
     // How many errors and warnings the language server found in this file.
     const FileDiagnostics *found=panel->kind==PANEL_EDITOR ? panel->diagnostics : NULL;
     if (found && found->warnings) {
         char text[32];
         SDL_snprintf(text,sizeof text,"%d warning%s",found->warnings,found->warnings==1 ? "" : "s");
         right_label(v,right,chip,text,tint(v,THEME_GOLD));
-        right-=text_width(font,text)+2*PAD;
+        right-=text_width(v,font,text)+2*PAD;
     }
     if (found && found->errors) {
         char text[32];
         SDL_snprintf(text,sizeof text,"%d error%s",found->errors,found->errors==1 ? "" : "s");
         right_label(v,right,chip,text,tint(v,THEME_LOVE));
-        right-=text_width(font,text)+2*PAD;
+        right-=text_width(v,font,text)+2*PAD;
     }
     if (*recording) {
         ui_label(v,left,chip,recording,mix(tint(v,THEME_BASE),tint(v,THEME_ROSE),70));
-        left+=text_width(font,recording)+2*PAD;
+        left+=text_width(v,font,recording)+2*PAD;
     }
     if (*pending) {
         ellipsized(v,left,chip,right-left,pending,subtle);
-        left+=text_width(font,pending)+2*PAD;
+        left+=text_width(v,font,pending)+2*PAD;
     }
     const Explorer *x=&panel->explorer;
     int chosen=panel->kind==PANEL_EXPLORER ? chosen_count(x) : 0;
@@ -1308,10 +1296,10 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
             if (!item.directory) bytes+=item.size;
         }
         char size[32];
-        size_text(size,sizeof size,bytes);
+        format_size(size,sizeof size,bytes);
         SDL_snprintf(info,sizeof info,"%d selected%s%s",chosen,folders ? "" : ", ",folders ? "" : size);
         ellipsized(v,left,chip,right-left,info,tint(v,THEME_IRIS));
-        left+=text_width(font,info)+2*PAD;
+        left+=text_width(v,font,info)+2*PAD;
     }
     if (*v->hint) ellipsized(v,left,chip,right-left,v->hint,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),60));
     else if (here) {
@@ -1322,13 +1310,13 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
     else if (v->clip.count && panel->kind==PANEL_EXPLORER) {
         SDL_snprintf(info,sizeof info,"%d %s, ready to paste",v->clip.count,v->clip.cut ? "cut" : "copied");
         ellipsized(v,left,chip,right-left,info,subtle);
-        left+=text_width(font,info)+2*PAD;
+        left+=text_width(v,font,info)+2*PAD;
     }
-    if (*v->hint) left+=text_width(font,v->hint)+2*PAD;
+    if (*v->hint) left+=text_width(v,font,v->hint)+2*PAD;
     // The full path fills whatever room is left. Its end matters most, so cut off its start.
     const char *path=panel->kind==PANEL_EXPLORER ? panel->explorer.dir : panel->path;
     if (!path || right-left<8*v->cell) return;
-    int path_width=text_width(font,path);
+    int path_width=text_width(v,font,path);
     clip_to(v,(Rect){left,chip.y,right-left,chip.h});
     ui_label(v,right-path_width,chip,path,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),30));
     SDL_SetRenderClipRect(v->renderer,NULL);
@@ -1373,7 +1361,7 @@ static void draw_dialog(View *v,int w,int h) {
     int right=box.x+width-pad, y=box.y+height-pad-button;
     for (int i=d->count-1;i>=0;i--) {
         const char *name=d->buttons[i];
-        int button_width=text_width(font,name)+24;
+        int button_width=text_width(v,font,name)+24;
         Rect r={right-button_width,y,button_width,button};
         bool on=i==d->selected;
         unsigned color=tint(v,on ? THEME_TEXT : THEME_SUBTLE);
@@ -1388,7 +1376,7 @@ static void draw_dialog(View *v,int w,int h) {
         ui_label(v,r.x+12,r,name,color);
         // Underline the shortcut letter.
         char first[2]={name[0],0};
-        fill(v,(Rect){r.x+12,r.y+(r.h+line)/2-1,text_width(font,first),1},color);
+        fill(v,(Rect){r.x+12,r.y+(r.h+line)/2-1,text_width(v,font,first),1},color);
     }
 }
 
@@ -1452,14 +1440,14 @@ void draw(View *v) {
         const char *caption=captions[v->file_action];
         Rect row={PAD,h-v->bar,w-2*PAD,v->bar};
         ui_label(v,row.x,row,caption,tint(v,THEME_ROSE));
-        int left=row.x+text_width(ui_font(v),caption)+PAD;
+        int left=row.x+text_width(v,ui_font(v),caption)+PAD;
         int right=w-PAD-2;
-        int width=text_width(v->font,v->entry_name);
+        int width=text_width(v,v->font,v->entry_name);
         clip_to(v,(Rect){left,row.y,SDL_max(1,right-left+2),row.h});
         int line=TTF_GetFontHeight(v->font);
         int x=SDL_min(left,right-width), y=row.y+(row.h-line)/2;
-        int caret=span_width(v->font,v->entry_name,v->entry_cursor);
-        int anchor=span_width(v->font,v->entry_name,v->entry_anchor);
+        int caret=span_width(v,v->font,v->entry_name,v->entry_cursor);
+        int anchor=span_width(v,v->font,v->entry_name,v->entry_anchor);
         // Long text stays right-aligned until the caret would leave the field.
         x=SDL_max(x,left-caret);
         fill(v,(Rect){x+SDL_min(caret,anchor),y,SDL_abs(caret-anchor),line},tint(v,THEME_SELECTION));

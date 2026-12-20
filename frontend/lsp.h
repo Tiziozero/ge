@@ -15,7 +15,11 @@ typedef struct {
     char *path;
     Diagnostic *items;
     int count, errors, warnings;
+    unsigned long stamp; /* new each time the list changes, so a copy can tell it is out of date */
 } FileDiagnostics;
+
+// Free the list's items and messages (not the path or the struct itself).
+void lsp_free_diagnostics(FileDiagnostics *f);
 
 typedef struct Lsp Lsp;
 

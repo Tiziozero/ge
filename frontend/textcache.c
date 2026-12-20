@@ -18,6 +18,7 @@ typedef struct Entry {
     struct Entry *next;
     TTF_Font *font;
     int wrap, w, h;
+    int measured;              /* its width as TTF_GetStringSize gives it, or -1 until asked */
     Uint32 hash;
     size_t length;
     SDL_Texture *texture;
@@ -60,7 +61,7 @@ void text_cache_clear(TextCache *c) {
         while (c->buckets[i]) {
             Entry *e=c->buckets[i];
             c->buckets[i]=e->next;
-            SDL_DestroyTexture(e->texture);
+            if (e->texture) SDL_DestroyTexture(e->texture);
             SDL_free(e);
         }
     }
@@ -249,36 +250,53 @@ static Uint32 hash_text(TTF_Font *font, int wrap, const char *text, size_t n) {
     return h;
 }
 
-void text_cache_string(TextCache *c, SDL_Renderer *r, TTF_Font *font, int x, int y,
-                       const char *text, size_t n, int wrap, SDL_Color color) {
-    if (!n) return;
-    // Glyphs collected so far were meant to go under this.
-    draw_quads(c,r);
+// The entry for a string, made without an image when it is new. NULL when out of memory.
+static Entry *find_entry(TextCache *c, TTF_Font *font, int wrap, const char *text, size_t n) {
     Uint32 hash=hash_text(font,wrap,text,n);
     Entry **bucket=&c->buckets[hash%BUCKETS], *e=*bucket;
     while (e && !(e->hash==hash && e->font==font && e->wrap==wrap && e->length==n && !memcmp(e->text,text,n)))
         e=e->next;
     if (!e) {
-        static const SDL_Color white={255,255,255,255};
-        SDL_Surface *s=wrap>=0 ? TTF_RenderText_Blended_Wrapped(font,text,n,white,wrap)
-                              : TTF_RenderText_Blended(font,text,n,white);
-        if (!s) return;
-        SDL_Texture *texture=SDL_CreateTextureFromSurface(r,s);
-        int w=s->w, h=s->h;
-        SDL_DestroySurface(s);
-        if (!texture) return;
         e=SDL_malloc(sizeof *e+n+1);
-        if (!e) {
-            SDL_DestroyTexture(texture);
-            return;
-        }
-        *e=(Entry){.next=*bucket,.font=font,.wrap=wrap,.w=w,.h=h,.hash=hash,.length=n,.texture=texture};
+        if (!e) return NULL;
+        *e=(Entry){.next=*bucket,.font=font,.wrap=wrap,.hash=hash,.length=n,.measured=-1};
         memcpy(e->text,text,n);
         e->text[n]=0;
         *bucket=e;
         c->entry_count++;
     }
     e->frame=c->frame;
+    return e;
+}
+
+int text_cache_width(TextCache *c, TTF_Font *font, const char *text, size_t n) {
+    if (!n) return 0;
+    Entry *e=c ? find_entry(c,font,-1,text,n) : NULL;
+    if (e && e->measured>=0) return e->measured;
+    int width=0;
+    TTF_GetStringSize(font,text,n,&width,NULL);
+    if (e) e->measured=width;
+    return width;
+}
+
+void text_cache_string(TextCache *c, SDL_Renderer *r, TTF_Font *font, int x, int y,
+                       const char *text, size_t n, int wrap, SDL_Color color) {
+    if (!n) return;
+    // Glyphs collected so far were meant to go under this.
+    draw_quads(c,r);
+    Entry *e=find_entry(c,font,wrap,text,n);
+    if (!e) return;
+    if (!e->texture) {
+        static const SDL_Color white={255,255,255,255};
+        SDL_Surface *s=wrap>=0 ? TTF_RenderText_Blended_Wrapped(font,text,n,white,wrap)
+                              : TTF_RenderText_Blended(font,text,n,white);
+        if (!s) return;
+        e->texture=SDL_CreateTextureFromSurface(r,s);
+        e->w=s->w;
+        e->h=s->h;
+        SDL_DestroySurface(s);
+        if (!e->texture) return;
+    }
     SDL_SetTextureColorMod(e->texture,color.r,color.g,color.b);
     SDL_SetTextureAlphaMod(e->texture,color.a);
     SDL_FRect dst={(float)x,(float)y,(float)e->w,(float)e->h};
@@ -288,7 +306,7 @@ void text_cache_string(TextCache *c, SDL_Renderer *r, TTF_Font *font, int x, int
 // Strings not drawn for a while go, and so does anything not on screen once there are many.
 void text_cache_frame(TextCache *c) {
     if (!c) return;
-    enum { IDLE_FRAMES=120, MOST=512 };
+    enum { IDLE_FRAMES=120, MOST=1024 };
     Uint64 oldest=c->frame>IDLE_FRAMES ? c->frame-IDLE_FRAMES : 0;
     if (c->entry_count>MOST) oldest=c->frame;
     for (int i=0;i<BUCKETS;i++) {
@@ -296,7 +314,7 @@ void text_cache_frame(TextCache *c) {
             Entry *e=*at;
             if (e->frame>=oldest) { at=&e->next; continue; }
             *at=e->next;
-            SDL_DestroyTexture(e->texture);
+            if (e->texture) SDL_DestroyTexture(e->texture);
             SDL_free(e);
             c->entry_count--;
         }
