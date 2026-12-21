@@ -24,7 +24,7 @@ typedef struct {
     unsigned id;      /* never reused, so work that finishes later can tell if its pane is still there */
     char *path;
     FileDiagnostics *diagnostics; /* the pane's own copy of what every server found in its file, or NULL */
-    unsigned long diagnostics_key; /* which versions of the servers' lists that copy was made from */
+    u64 diagnostics_key; /* which versions of the servers' lists that copy was made from */
     Highlight *highlight; /* where highlighting and line numbers stood at points down the file */
     Editor editor;
     union { Explorer explorer; Terminal *terminal; ImageView image; };

@@ -15,7 +15,7 @@ typedef struct {
     char *path;
     Diagnostic *items;
     int count, errors, warnings;
-    unsigned long stamp; /* new each time the list changes, so a copy can tell it is out of date */
+    u64 stamp; /* new each time the list changes, so a copy can tell it is out of date */
 } FileDiagnostics;
 
 // Free the list's items and messages (not the path or the struct itself).
@@ -26,7 +26,8 @@ typedef struct Lsp Lsp;
 // Posted when a server has sent something, to wake the main loop.
 extern Uint32 lsp_event;
 
-Lsp *lsp_start(const LspServer *server);
+// root is the project folder, or NULL for the folder ge runs in.
+Lsp *lsp_start(const LspServer *server, const char *root);
 void lsp_stop(Lsp *l);
 const char *lsp_failure(Lsp *l); /* why the server stopped, or NULL while it runs */
 // Handle what the server sent. True when something on screen may have changed.
@@ -49,5 +50,24 @@ bool lsp_hover(Lsp *l, const char *path, int line, int col);
 // The answer, once it has come (answered is then true). The caller frees the text with SDL_free;
 // it is NULL when the server had nothing to say.
 char *lsp_take_hover(Lsp *l, bool *answered);
+// A suggestion for the text at the cursor, from textDocument/completion.
+typedef struct {
+    char *label;    /* shown in the list */
+    char *insert;   /* what goes in its place */
+    char *filter;   /* what the typed text is matched against */
+    char *detail;   /* a type or signature, or NULL */
+    char *sort;     /* the server's order */
+    int line, col;  /* 0-based, columns in bytes: where the text it replaces starts; line -1 for no place given */
+} LspCompletion;
+
+// Ask for suggestions at a 0-based line and byte column.
+bool lsp_completion(Lsp *l, const char *path, int line, int col);
+// The answer, once it has come (answered is then true), in the server's order. The caller frees it
+// with lsp_free_completions. NULL with answered set means the server had none.
+LspCompletion *lsp_take_completion(Lsp *l, bool *answered, int *count);
+void lsp_free_completions(LspCompletion *items, int count);
+// An error the server asked ge to show (window/showMessage), once; the caller frees it with SDL_free.
+char *lsp_take_message(Lsp *l);
+
 // Tell the server a file was saved; some run their full checks only then.
 void lsp_saved(Lsp *l, const char *path);

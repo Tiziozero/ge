@@ -305,8 +305,8 @@ static int term_score(const char *path, const char *term, size_t n, bool fold, b
 }
 
 // Words in the query, split by spaces, must all match, in any order. LONG_MIN means no match.
-static long file_score(const char *query, const char *path, bool fold, bool *marked) {
-    long total=0;
+static i64 file_score(const char *query, const char *path, bool fold, bool *marked) {
+    i64 total=0;
     for (const char *p=query; *p; ) {
         while (*p==' ') p++;
         size_t n=strcspn(p," ");
@@ -316,7 +316,7 @@ static long file_score(const char *query, const char *path, bool fold, bool *mar
         total+=score;
         p+=n;
     }
-    return total*256-(long)SDL_min(strlen(path),255);
+    return total*256-(i64)SDL_min(strlen(path),255);
 }
 
 void search_marks(const Search *s, const char *path, bool *marked) {
@@ -324,7 +324,7 @@ void search_marks(const Search *s, const char *path, bool *marked) {
     if (s->mode==FIND_FILE) file_score(s->query,path,ignore_case(s->query),marked);
 }
 
-typedef struct { long score; int index; } Ranked;
+typedef struct { i64 score; int index; } Ranked;
 
 static int SDLCALL compare_ranked(const void *a, const void *b) {
     const Ranked *x=a, *y=b;
@@ -338,7 +338,7 @@ static int SDLCALL rank_files(void *user) {
     bool fold=ignore_case(s->query);
     int found=0;
     for (int i=0; i<s->file_count && !SDL_GetAtomicInt(&s->cancel); i++) {
-        long score=file_score(s->query,s->files[i],fold,NULL);
+        i64 score=file_score(s->query,s->files[i],fold,NULL);
         if (score!=LONG_MIN) ranked[found++]=(Ranked){score,i};
     }
     SDL_qsort(ranked,(size_t)found,sizeof *ranked,compare_ranked);

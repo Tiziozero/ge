@@ -30,7 +30,7 @@ static const char *const names[COMMAND_COUNT] = {
     [CENTER_VIEW]="center_view", [ERASE_WORD]="delete_word_back", [REMOVE_WORD]="delete_word",
     [ERASE_LINE]="delete_to_line_start", [WORD_LEFT]="word_left", [WORD_RIGHT]="word_right",
     [TOP_OF_FILE]="file_start", [END_OF_FILE]="file_end", [SMART_HOME]="smart_home",
-    [COMMAND_LINE]="command", [OPEN_FILE]="open", [SAVE_FILE]="save", [SAVE_AS]="save_as",
+    [COMMAND_LINE]="shell", [OPEN_FILE]="open", [SAVE_FILE]="save", [SAVE_AS]="save_as",
     [PASTE]="paste", [SPLIT_RIGHT]="split_right", [SPLIT_DOWN]="split_down", [CYCLE]="cycle",
     [CLOSE_VIEW]="close_view", [FOCUS_LEFT]="focus_left", [FOCUS_RIGHT]="focus_right",
     [FOCUS_UP]="focus_up", [FOCUS_DOWN]="focus_down", [NEW_TAB]="new_tab", [CLOSE_TAB]="close_tab",
@@ -58,7 +58,7 @@ static const char *const names[COMMAND_COUNT] = {
     [BOOKMARK_1]="bookmark_1", [BOOKMARK_2]="bookmark_2", [BOOKMARK_3]="bookmark_3",
     [BOOKMARK_4]="bookmark_4", [BOOKMARK_5]="bookmark_5", [BOOKMARK_6]="bookmark_6",
     [BOOKMARK_7]="bookmark_7", [BOOKMARK_8]="bookmark_8", [BOOKMARK_9]="bookmark_9",
-    [LUA_EXECUTOR]="lua_executor", [NEW_TERMINAL]="new_terminal", [NEW_EXPLORER]="new_explorer",
+    [LUA_EXECUTOR]="lua_executor", [COMMAND_PROMPT]="command_line", [NEW_TERMINAL]="new_terminal", [NEW_EXPLORER]="new_explorer",
     [REVEAL_IN_EXPLORER]="reveal_in_explorer", [COMMAND_PALETTE]="command_palette", [COMPLETE]="complete", [RUN_LUA]="<function>",
 };
 
@@ -290,8 +290,8 @@ static void copy_field(lua_State *L,const char *key,char *out,size_t size) {
 // ge.syntax{name=, extensions={}, keyword={}, builtin={}, constant={}, type={}, declare={},
 //           line_comment=, block_comment={open, close}, strings=, escape=, directive=,
 //           long_strings={{open, close}, ...}, word_chars=, markup=, properties=}
-// ge.lsp{name=, command={program, arguments...}, languages={syntax names}}
-// Any number of servers, arguments and languages. Everything is checked before anything is
+// ge.lsp{name=, command={program, arguments...}, languages={syntax names}, root_markers={file names}}
+// root_markers is optional. Any number of servers, arguments and languages. Everything is checked before anything is
 // allocated, because a Lua error jumps straight out and would leak what was allocated so far.
 static const char *lsp_string(lua_State *L,int table,const char *key,int index) {
     if (index) lua_rawgeti(L,table,index);
@@ -304,8 +304,9 @@ static const char *lsp_string(lua_State *L,int table,const char *key,int index) 
     return text;
 }
 
-static int list_length(lua_State *L,int table,const char *key) {
+static int list_length(lua_State *L,int table,const char *key,bool optional) {
     lua_getfield(L,table,key);
+    if (optional && lua_isnil(L,-1)) { lua_pop(L,1); return 0; }
     if (!lua_istable(L,-1)) luaL_error(L,"lsp %s must be a list",key);
     int n=(int)lua_rawlen(L,-1);
     if (!n) luaL_error(L,"lsp %s needs at least one entry",key);
@@ -316,11 +317,12 @@ static int list_length(lua_State *L,int table,const char *key) {
 static int set_lsp(lua_State *L) {
     Keymap *map=config(L);
     luaL_checktype(L,1,LUA_TTABLE);
-    static const char *const lists[]={"command","languages"};
-    int counts[2];
+    static const char *const lists[]={"command","languages","root_markers"};
+    int counts[3];
     size_t bytes=sizeof(LspServer)+strlen(lsp_string(L,1,"name",0))+1;
-    for (int list=0;list<2;list++) {
-        counts[list]=list_length(L,1,lists[list]);
+    for (int list=0;list<3;list++) {
+        counts[list]=list_length(L,1,lists[list],list==2);
+        if (!counts[list]) { bytes+=sizeof(char *); continue; }
         lua_getfield(L,1,lists[list]);
         for (int i=1;i<=counts[list];i++) bytes+=sizeof(char *)+strlen(lsp_string(L,-1,lists[list],i))+1;
         lua_pop(L,1);
@@ -336,17 +338,21 @@ static int set_lsp(lua_State *L) {
     LspServer *server=malloc(bytes);
     if (!server) return luaL_error(L,"out of memory");
     char **slots=(char **)(server+1);
-    char *text=(char *)(slots+counts[0]+1+counts[1]+1);
+    char *text=(char *)(slots+counts[0]+1+counts[1]+1+counts[2]+1);
     server->args=slots;
     server->languages=slots+counts[0]+1;
+    server->markers=server->languages+counts[1]+1;
     server->arg_count=counts[0];
     server->language_count=counts[1];
+    server->marker_count=counts[2];
     const char *name=lsp_string(L,1,"name",0);
     server->name=text;
     text+=strlen(name)+1;
     memcpy(server->name,name,strlen(name)+1);
-    for (int list=0;list<2;list++) {
-        char **out=list ? server->languages : server->args;
+    for (int list=0;list<3;list++) {
+        char **out=list==0 ? server->args : list==1 ? server->languages : server->markers;
+        out[counts[list]]=NULL;
+        if (!counts[list]) continue;
         lua_getfield(L,1,lists[list]);
         for (int i=1;i<=counts[list];i++) {
             const char *item=lsp_string(L,-1,lists[list],i);
@@ -377,6 +383,8 @@ bool same_servers(const Keymap *a,const Keymap *b) {
             return false;
         for (int j=0;j<x->arg_count;j++) if (strcmp(x->args[j],y->args[j])) return false;
         for (int j=0;j<x->language_count;j++) if (strcmp(x->languages[j],y->languages[j])) return false;
+        if (x->marker_count!=y->marker_count) return false;
+        for (int j=0;j<x->marker_count;j++) if (strcmp(x->markers[j],y->markers[j])) return false;
     }
     return true;
 }

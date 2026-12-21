@@ -1,12 +1,14 @@
 diff --git a/engine/config.c b/engine/config.c
-index 15910a3..b48b9bb 100644
+index 15910a3..332b389 100644
 --- a/engine/config.c
 +++ b/engine/config.c
-@@ -291,35 +291,112 @@ static void copy_field(lua_State *L,const char *key,char *out,size_t size) {
+@@ -290,36 +290,121 @@ static void copy_field(lua_State *L,const char *key,char *out,size_t size) {
+ // ge.syntax{name=, extensions={}, keyword={}, builtin={}, constant={}, type={}, declare={},
  //           line_comment=, block_comment={open, close}, strings=, escape=, directive=,
  //           long_strings={{open, close}, ...}, word_chars=, markup=, properties=}
- // ge.lsp{name=, command={program, arguments...}, languages={syntax names}}
-+// Any number of servers, arguments and languages. Everything is checked before anything is
+-// ge.lsp{name=, command={program, arguments...}, languages={syntax names}}
++// ge.lsp{name=, command={program, arguments...}, languages={syntax names}, root_markers={file names}}
++// root_markers is optional. Any number of servers, arguments and languages. Everything is checked before anything is
 +// allocated, because a Lua error jumps straight out and would leak what was allocated so far.
 +static const char *lsp_string(lua_State *L,int table,const char *key,int index) {
 +    if (index) lua_rawgeti(L,table,index);
@@ -19,8 +21,9 @@ index 15910a3..b48b9bb 100644
 +    return text;
 +}
 +
-+static int list_length(lua_State *L,int table,const char *key) {
++static int list_length(lua_State *L,int table,const char *key,bool optional) {
 +    lua_getfield(L,table,key);
++    if (optional && lua_isnil(L,-1)) { lua_pop(L,1); return 0; }
 +    if (!lua_istable(L,-1)) luaL_error(L,"lsp %s must be a list",key);
 +    int n=(int)lua_rawlen(L,-1);
 +    if (!n) luaL_error(L,"lsp %s needs at least one entry",key);
@@ -37,11 +40,14 @@ index 15910a3..b48b9bb 100644
 -    lua_getfield(L,1,"name");
 -    copy_field(L,"name",server.name,sizeof server.name);
 -    lua_pop(L,1);
-     static const char *const lists[]={"command","languages"};
-+    int counts[2];
+-    static const char *const lists[]={"command","languages"};
+-    for (int list=0;list<2;list++) {
++    static const char *const lists[]={"command","languages","root_markers"};
++    int counts[3];
 +    size_t bytes=sizeof(LspServer)+strlen(lsp_string(L,1,"name",0))+1;
-     for (int list=0;list<2;list++) {
-+        counts[list]=list_length(L,1,lists[list]);
++    for (int list=0;list<3;list++) {
++        counts[list]=list_length(L,1,lists[list],list==2);
++        if (!counts[list]) { bytes+=sizeof(char *); continue; }
          lua_getfield(L,1,lists[list]);
 -        if (!lua_istable(L,-1)) return luaL_error(L,"lsp %s must be a list",lists[list]);
 -        int limit=list ? 4 : 8, n=(int)lua_rawlen(L,-1);
@@ -65,17 +71,21 @@ index 15910a3..b48b9bb 100644
 +    LspServer *server=malloc(bytes);
 +    if (!server) return luaL_error(L,"out of memory");
 +    char **slots=(char **)(server+1);
-+    char *text=(char *)(slots+counts[0]+1+counts[1]+1);
++    char *text=(char *)(slots+counts[0]+1+counts[1]+1+counts[2]+1);
 +    server->args=slots;
 +    server->languages=slots+counts[0]+1;
++    server->markers=server->languages+counts[1]+1;
 +    server->arg_count=counts[0];
 +    server->language_count=counts[1];
++    server->marker_count=counts[2];
 +    const char *name=lsp_string(L,1,"name",0);
 +    server->name=text;
 +    text+=strlen(name)+1;
 +    memcpy(server->name,name,strlen(name)+1);
-+    for (int list=0;list<2;list++) {
-+        char **out=list ? server->languages : server->args;
++    for (int list=0;list<3;list++) {
++        char **out=list==0 ? server->args : list==1 ? server->languages : server->markers;
++        out[counts[list]]=NULL;
++        if (!counts[list]) continue;
 +        lua_getfield(L,1,lists[list]);
 +        for (int i=1;i<=counts[list];i++) {
 +            const char *item=lsp_string(L,-1,lists[list],i);
@@ -108,6 +118,8 @@ index 15910a3..b48b9bb 100644
 +            return false;
 +        for (int j=0;j<x->arg_count;j++) if (strcmp(x->args[j],y->args[j])) return false;
 +        for (int j=0;j<x->language_count;j++) if (strcmp(x->languages[j],y->languages[j])) return false;
++        if (x->marker_count!=y->marker_count) return false;
++        for (int j=0;j<x->marker_count;j++) if (strcmp(x->markers[j],y->markers[j])) return false;
 +    }
 +    return true;
 +}
@@ -131,7 +143,7 @@ index 15910a3..b48b9bb 100644
  static int set_syntax(lua_State *L) {
      static const char *const lists[]={"keyword","builtin","constant","type","declare",NULL};
      Keymap *map=config(L);
-@@ -353,6 +430,7 @@ static int set_syntax(lua_State *L) {
+@@ -353,6 +438,7 @@ static int set_syntax(lua_State *L) {
                      Word *w=&map->words[map->word_count++];
                      memcpy(w->text,word,length+1);
                      w->kind=(unsigned char)list;
@@ -139,7 +151,7 @@ index 15910a3..b48b9bb 100644
                  }
                  lua_pop(L,1);
              }
-@@ -398,6 +476,7 @@ static int set_syntax(lua_State *L) {
+@@ -398,6 +484,7 @@ static int set_syntax(lua_State *L) {
      for (int i=0;i<map->syntax_count;i++)
          if (!strcmp(map->syntaxes[i].name,s.name)) return luaL_error(L,"syntax '%s' is defined twice",s.name);
      s.count=map->word_count-s.first;
@@ -147,7 +159,7 @@ index 15910a3..b48b9bb 100644
      map->syntaxes[map->syntax_count++]=s;
      return 0;
  }
-@@ -522,10 +601,12 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
+@@ -522,10 +609,12 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
      const char *why=lua_tostring(L,-1);
      snprintf(message,capacity,"%s",why ? why : "init.lua raised a non-string error");
      lua_close(L);
@@ -247,6 +259,25 @@ index 978303a..28eafb9 100644
  }
  
  void resize_pane(Tab *t, bool vertical, int pixels) {
+diff --git a/engine/editor.h b/engine/editor.h
+index 0d8a004..7f4a577 100644
+--- a/engine/editor.h
++++ b/engine/editor.h
+@@ -1,12 +1,13 @@
+ #pragma once
+ #include <stdbool.h>
+ #include <stddef.h>
++#include "types.h"
+ 
+ typedef struct {
+     char *bytes;
+     size_t length, capacity;
+     bool dirty, crlf;
+-    unsigned long changes; /* counts edits, so a language server knows when to look again */
++    u64 changes; /* counts edits, so a language server knows when to look again */
+     size_t edited_from;    /* the first byte any edit touched since the view last caught up; SIZE_MAX for none */
+ } Document;
+ 
 diff --git a/engine/modal.c b/engine/modal.c
 index befa5af..3007c7d 100644
 --- a/engine/modal.c
@@ -499,7 +530,7 @@ index befa5af..3007c7d 100644
      if (cmd==SELECT_CHAR || cmd==SELECT_LINE) {
          Mode target=cmd==SELECT_CHAR ? VISUAL : LINES;
 diff --git a/engine/modal.h b/engine/modal.h
-index 67f1a3e..99d008d 100644
+index 67f1a3e..5fb2753 100644
 --- a/engine/modal.h
 +++ b/engine/modal.h
 @@ -38,7 +38,8 @@ typedef struct {
@@ -533,7 +564,7 @@ index 67f1a3e..99d008d 100644
  } Syntax;
  
  typedef struct {
-@@ -86,9 +90,11 @@ typedef struct {
+@@ -86,10 +90,13 @@ typedef struct {
  } Binding;
  
  // A language server: the program to run and the languages (syntax names) it handles.
@@ -541,13 +572,16 @@ index 67f1a3e..99d008d 100644
 +// Each one is a single allocation: the lists and their strings follow the struct.
  typedef struct {
 -    char name[24], args[8][128], languages[4][24];
+-    int arg_count, language_count;
 +    char *name;
 +    char **args;      /* the program, then its arguments */
 +    char **languages;
-     int arg_count, language_count;
++    char **markers;   /* root_markers: files that show a project uses this server; none means always */
++    int arg_count, language_count, marker_count;
  } LspServer;
  typedef struct {
-@@ -98,7 +104,7 @@ typedef struct {
+     Binding entries[1024];
+@@ -98,7 +105,7 @@ typedef struct {
      bool borderless; /* no title bar or frame from the system */
      int scroll_margin;     /* lines kept between the cursor and the top or bottom edge */
      bool center_half_page; /* half-page moves put the cursor in the middle of the pane */
@@ -556,7 +590,7 @@ index 67f1a3e..99d008d 100644
      bool readline_words;   /* terminal word keys: true for bash/zsh/fish, false for PowerShell */
      int scrollback;        /* terminal lines kept after they scroll off the top */
      char font[1024];
-@@ -107,8 +113,8 @@ typedef struct {
+@@ -107,8 +114,8 @@ typedef struct {
      Syntax syntaxes[MAX_SYNTAXES];
      Word words[MAX_WORDS];
      int syntax_count, word_count;
@@ -567,7 +601,7 @@ index 67f1a3e..99d008d 100644
      void *lua; /* the lua_State init.lua ran in, kept for the functions keys call */
  } Keymap;
  
-@@ -120,5 +126,9 @@ void normalize(Modal *m, Editor *e);
+@@ -120,5 +127,9 @@ void normalize(Modal *m, Editor *e);
  size_t word_at(const Document *d, size_t pos, size_t *end);
  size_t word_edge(const char *s, size_t length, size_t pos, bool back);
  int edit_line(char *text, size_t capacity, size_t *cursor, size_t *anchor, const char *typed, Command cmd);
@@ -578,8 +612,278 @@ index 67f1a3e..99d008d 100644
 +// How many ( [ { are open before pos, not counting any inside strings or comments.
 +size_t bracket_depth(const Document *d,const Syntax *syntax,size_t pos);
  bool execute(Modal *m, Editor *e, Command cmd);
+diff --git a/engine/types.h b/engine/types.h
+new file mode 100644
+index 0000000..1ff6b47
+--- /dev/null
++++ b/engine/types.h
+@@ -0,0 +1,17 @@
++#pragma once
++// Fixed-size numbers. long is 32 bits on Windows and 64 on Linux and macOS, so it is never used:
++// these say exactly how wide each number is everywhere.
++#include <stdint.h>
++#include <stddef.h>
++#include <inttypes.h>
++
++typedef uint8_t  u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int8_t   i8;
++typedef int16_t  i16;
++typedef int32_t  i32;
++typedef int64_t  i64;
++typedef float    f32;
++typedef double   f64;
+diff --git a/frontend/complete.c b/frontend/complete.c
+index 1c4b611..f935745 100644
+--- a/frontend/complete.c
++++ b/frontend/complete.c
+@@ -13,6 +13,37 @@ size_t completion_start(const Document *d, size_t pos) {
+     return pos;
+ }
+ 
++const char *choice_text(const Choice *choice) {
++    return choice->insert ? choice->insert : choice->label;
++}
++
++static const char *choice_filter(const Choice *choice) {
++    return choice->filter ? choice->filter : choice->label;
++}
++
++void completion_free_choice(Choice *choice) {
++    SDL_free(choice->label);
++    SDL_free(choice->insert);
++    SDL_free(choice->filter);
++    SDL_free(choice->detail);
++}
++
++void completion_close(Completion *c) {
++    for (int i=0;i<c->count;i++) completion_free_choice(&c->items[i]);
++    SDL_free(c->items);
++    *c=(Completion){0};
++}
++
++static bool grow(Completion *c) {
++    if (c->count<c->capacity) return true;
++    int capacity=c->capacity ? 2*c->capacity : 64;
++    Choice *grown=SDL_realloc(c->items,(size_t)capacity*sizeof *grown);
++    if (!grown) return false;
++    c->items=grown;
++    c->capacity=capacity;
++    return true;
++}
++
+ typedef struct { const char *at; size_t length, distance; } Found;
+ typedef struct { Found *items; int count, capacity; } Finds;
+ 
+@@ -61,74 +92,108 @@ static int by_distance(const void *x, const void *y) {
+     return by_text(x,y);
+ }
+ 
+-void completion_close(Completion *c) {
+-    SDL_free(c->words);
+-    SDL_free(c->block);
+-    *c=(Completion){0};
+-}
+-
+-bool completion_open(Completion *c, unsigned panel, const Document *current, size_t start, size_t cursor,
++void completion_open(Completion *c, unsigned panel, const Document *current, size_t start, size_t cursor,
+                      const Document *const *others, int other_count) {
+     completion_close(c);
++    c->panel=panel;
++    c->start=start;
+     const char *prefix=current->bytes+start;
+     size_t n=cursor-start;
+     Finds f={0};
+     bool ok=scan(&f,current,prefix,n,start,cursor,0);
+     for (int i=0;ok && i<other_count;i++)
+         ok=scan(&f,others[i],prefix,n,SIZE_MAX,0,((size_t)1<<48)*(size_t)(i+1));
+-    if (!ok || !f.count) {
+-        SDL_free(f.items);
+-        return false;
+-    }
+     // Each word once, where it is nearest.
+     SDL_qsort(f.items,(size_t)f.count,sizeof *f.items,by_text);
+     int kept=0;
+-    size_t bytes=0;
+     for (int i=0;i<f.count;i++) {
+         const Found *w=&f.items[i];
+         if (kept && f.items[kept-1].length==w->length && !memcmp(f.items[kept-1].at,w->at,w->length)) continue;
+         f.items[kept++]=*w;
+-        bytes+=w->length+1;
+     }
+     SDL_qsort(f.items,(size_t)kept,sizeof *f.items,by_distance);
+-    c->words=SDL_malloc((size_t)kept*sizeof *c->words);
+-    c->block=SDL_malloc(bytes);
+-    if (!c->words || !c->block) {
+-        SDL_free(f.items);
+-        completion_close(c);
+-        return false;
+-    }
+-    char *at=c->block;
+-    for (int i=0;i<kept;i++) {
+-        memcpy(at,f.items[i].at,f.items[i].length);
+-        at[f.items[i].length]=0;
+-        c->words[i]=at;
+-        at+=f.items[i].length+1;
++    for (int i=0;i<kept && grow(c);i++) {
++        char *word=SDL_malloc(f.items[i].length+1);
++        if (!word) break;
++        memcpy(word,f.items[i].at,f.items[i].length);
++        word[f.items[i].length]=0;
++        c->items[c->count++]=(Choice){.label=word,.start=start};
+     }
+     SDL_free(f.items);
++}
++
++static char *copy(const char *text) {
++    return text ? SDL_strdup(text) : NULL;
++}
++
++bool completion_choice(Choice *out, const char *label, const char *insert, const char *filter,
++                       const char *detail, size_t start) {
++    *out=(Choice){.label=copy(label),.insert=insert && strcmp(insert,label) ? copy(insert) : NULL,
++                  .filter=filter && strcmp(filter,label) ? copy(filter) : NULL,
++                  .detail=detail && *detail ? copy(detail) : NULL,.start=start,.server=true};
++    bool ok=out->label && (!insert || !strcmp(insert,label) || out->insert) &&
++            (!filter || !strcmp(filter,label) || out->filter);
++    if (!ok) completion_free_choice(out);
++    return ok;
++}
++
++static int by_label(const void *x, const void *y) {
++    return strcmp(*(const char *const *)x,*(const char *const *)y);
++}
++
++bool completion_add(Completion *c, Choice *batch, int count) {
++    if (!count) return true;
++    // The texts the batch inserts, sorted, so each word is checked against them quickly.
++    const char **texts=SDL_malloc((size_t)count*sizeof *texts);
++    if (!texts) return false;
++    for (int i=0;i<count;i++) texts[i]=choice_text(&batch[i]);
++    SDL_qsort(texts,(size_t)count,sizeof *texts,by_label);
++    int kept=0;
++    for (int i=0;i<c->count;i++) {
++        const char *label=c->items[i].label;
++        if (!c->items[i].server && SDL_bsearch(&label,texts,(size_t)count,sizeof *texts,by_label)) {
++            completion_free_choice(&c->items[i]);
++            continue;
++        }
++        c->items[kept++]=c->items[i];
++    }
+     c->count=kept;
+-    c->panel=panel;
+-    c->start=start;
++    SDL_free(texts);
++    if (c->count+count>c->capacity) {
++        Choice *grown=SDL_realloc(c->items,(size_t)(c->count+count)*sizeof *grown);
++        if (!grown) return false;
++        c->items=grown;
++        c->capacity=c->count+count;
++    }
++    memmove(&c->items[count],c->items,(size_t)c->count*sizeof *c->items);
++    memcpy(c->items,batch,(size_t)count*sizeof *batch);
++    c->count+=count;
+     return true;
+ }
+ 
++// Words must go on past what is typed and match it exactly. Server suggestions are matched
++// without regard to case, as servers match them, and may equal what is typed.
++bool completion_fits(const Choice *choice, const Document *d, size_t cursor) {
++    if (choice->start>cursor) return false;
++    size_t n=cursor-choice->start;
++    const char *typed=d->bytes+choice->start, *filter=choice_filter(choice);
++    if (memchr(typed,'\n',n)) return false;
++    if (!choice->server) return strlen(filter)>n && !memcmp(filter,typed,n);
++    return strlen(filter)>=n && !SDL_strncasecmp(filter,typed,n);
++}
++
+ bool completion_narrow(Completion *c, const Document *d, size_t cursor) {
+-    if (cursor<c->start) { completion_close(c); return false; }
+-    size_t n=cursor-c->start;
+-    const char *prefix=d->bytes+c->start;
+-    for (size_t i=0;i<n;i++)
+-        if (!word_byte(prefix[i])) { completion_close(c); return false; }
+-    const char *chosen=c->words[c->selected];
++    if (cursor<c->start && !c->count) { completion_close(c); return false; }
++    const Choice *chosen=c->count ? &c->items[c->selected] : NULL;
+     int kept=0, selected=0;
+     for (int i=0;i<c->count;i++) {
+-        char *w=c->words[i];
+-        if (strlen(w)<=n || memcmp(w,prefix,n)) continue;
+-        if (w==chosen) selected=kept;
+-        c->words[kept++]=w;
++        if (!completion_fits(&c->items[i],d,cursor)) { completion_free_choice(&c->items[i]); continue; }
++        if (&c->items[i]==chosen) selected=kept;
++        c->items[kept++]=c->items[i];
+     }
+-    if (!kept) { completion_close(c); return false; }
+     c->count=kept;
+     c->selected=selected;
+     c->top=0;
++    if (!kept && !c->waiting) { completion_close(c); return false; }
+     return true;
+ }
+diff --git a/frontend/complete.h b/frontend/complete.h
+index 483afe6..2bac561 100644
+--- a/frontend/complete.h
++++ b/frontend/complete.h
+@@ -1,21 +1,44 @@
+ #pragma once
+ #include "../engine/editor.h"
+ 
+-// Word completion: the words in open files that start with what is typed before the cursor.
++// Completion at the cursor. Suggestions from language servers come first; after them, the words
++// in open files that start with what is typed before the cursor.
++typedef struct {
++    char *label;   /* shown in the list */
++    char *insert;  /* what replaces the text from start to the cursor; NULL means the label */
++    char *filter;  /* what the typed text must begin; NULL means the label */
++    char *detail;  /* from a language server: a type or signature; NULL for words */
++    size_t start;  /* where the text it replaces starts */
++    bool server;   /* from a language server, rather than a word in a file */
++} Choice;
++
+ typedef struct {
+     unsigned panel;  /* id of the pane it completes in; zero while closed */
+     size_t start;    /* where the word being completed starts */
+-    char **words;    /* nearest to the cursor first; all point into one block */
+-    char *block;
+-    int count, selected, top;
++    Choice *items;
++    int count, capacity, selected, top;
++    bool waiting;    /* language servers were asked and have not all answered */
+ } Completion;
+ 
+ // The start of the word that ends at pos.
+ size_t completion_start(const Document *d, size_t pos);
+-// Fill the list for the word from start to cursor in current, looking in the other documents too.
+-// False, with the list closed, when no word fits.
+-bool completion_open(Completion *c, unsigned panel, const Document *current, size_t start, size_t cursor,
++// Start a list in a pane for the word from start to cursor in current, with the words in current
++// and the other documents that begin it, nearest the cursor first. The list stays open with no
++// items while language servers are still to answer.
++void completion_open(Completion *c, unsigned panel, const Document *current, size_t start, size_t cursor,
+                      const Document *const *others, int other_count);
+-// Keep only the words that still fit after more was typed. False, with the list closed, if none do.
++// A language server's suggestion, with copies of the strings. False when out of memory.
++bool completion_choice(Choice *out, const char *label, const char *insert, const char *filter,
++                       const char *detail, size_t start);
++// Whether a choice still fits what is typed between its start and the cursor.
++bool completion_fits(const Choice *choice, const Document *d, size_t cursor);
++// Put a server's suggestions, in their order, ahead of everything in the list, taking them
++// over. Words that insert the same text as one of them are dropped, so nothing is listed twice.
++bool completion_add(Completion *c, Choice *batch, int count);
++void completion_free_choice(Choice *choice);
++// Keep only what still fits after more was typed. False, with the list closed, if nothing does
++// and no server is still to answer.
+ bool completion_narrow(Completion *c, const Document *d, size_t cursor);
++// The text to insert for a choice.
++const char *choice_text(const Choice *choice);
+ void completion_close(Completion *c);
 diff --git a/frontend/explorer.c b/frontend/explorer.c
-index e32c9e6..d7e40aa 100644
+index e32c9e6..14e88fc 100644
 --- a/frontend/explorer.c
 +++ b/frontend/explorer.c
 @@ -25,16 +25,89 @@ void clear_explorer(Explorer *x) {
@@ -651,7 +955,7 @@ index e32c9e6..d7e40aa 100644
 +    if (search==INVALID_HANDLE_VALUE) {
 +        DWORD code=GetLastError();
 +        // An empty drive root has no entries at all, not even . and ..
-+        return code==ERROR_FILE_NOT_FOUND ? true : SDL_SetError("Cannot open %s (Windows error %lu).",dir,(unsigned long)code);
++        return code==ERROR_FILE_NOT_FOUND ? true : SDL_SetError("Cannot open %s (Windows error %" PRIu32 ").",dir,(u32)code);
 +    }
 +    int this_year=current_year();
 +    bool ok=true;
@@ -759,6 +1063,24 @@ index e32c9e6..d7e40aa 100644
          break;
      case TOGGLE_HIDDEN:
          x->hide_dots=!x->hide_dots;
+@@ -351,7 +445,7 @@ static bool windows_error(DWORD code) {
+     if (code==ERROR_SHARING_VIOLATION)
+         return SDL_SetError("Another program is using this file or folder.");
+     if (code==ERROR_ACCESS_DENIED) return SDL_SetError("Access denied.");
+-    return SDL_SetError("File operation failed (Windows error %lu).",(unsigned long)code);
++    return SDL_SetError("File operation failed (Windows error %" PRIu32 ").",(u32)code);
+ }
+ #else
+ static bool posix_error(void) {
+@@ -418,7 +512,7 @@ bool change_entry(FileAction action,const char *oldpath,const char *path) {
+ // On Linux and macOS the new file keeps the old one's permissions.
+ bool write_file(const char *path,const void *bytes,size_t length) {
+     char *temp=NULL;
+-    if (SDL_asprintf(&temp,"%s.ge-%llu.tmp",path,(unsigned long long)SDL_GetTicksNS())<0)
++    if (SDL_asprintf(&temp,"%s.ge-%" PRIu64 ".tmp",path,(u64)SDL_GetTicksNS())<0)
+         return SDL_SetError("Out of memory.");
+     bool written=SDL_SaveFile(temp,bytes,length);
+ #ifndef _WIN32
 @@ -519,7 +613,7 @@ static bool remove_tree(FileJob *job,const char *path) {
      }
      // List first: deleting while a folder is being read can skip entries.
@@ -777,6 +1099,15 @@ index e32c9e6..d7e40aa 100644
          for (int i=0;ok && i<list.total;i++) {
              char *source=NULL, *dest=NULL;
              ok=SDL_asprintf(&source,"%s/%s",from,list.entries[i].name)>=0 &&
+@@ -618,7 +712,7 @@ static bool transfer(FileJob *job,int index) {
+         // Finish the new file before the old one is replaced.
+         char *temp=NULL;
+         bool renamed=job->kind==JOB_MOVE && SDL_RenamePath(from,to);
+-        ok=renamed || (SDL_asprintf(&temp,"%s.ge-%llu.tmp",job->dir,(unsigned long long)SDL_GetTicksNS())>=0 &&
++        ok=renamed || (SDL_asprintf(&temp,"%s.ge-%" PRIu64 ".tmp",job->dir,(u64)SDL_GetTicksNS())>=0 &&
+                        copy_tree(job,from,temp));
+         if (ok && !renamed && !SDL_RenamePath(temp,to)) {
+             char why[512];
 diff --git a/frontend/explorer.h b/frontend/explorer.h
 index eb69050..5b8f5f7 100644
 --- a/frontend/explorer.h
@@ -801,10 +1132,19 @@ index eb69050..5b8f5f7 100644
  char *explorer_action(Explorer *x, Command cmd, unsigned count, int rows);
  void explorer_seek(Explorer *x, const char *target, bool back, unsigned count);
 diff --git a/frontend/lsp.c b/frontend/lsp.c
-index 8961111..f1f15ec 100644
+index 8961111..90320e3 100644
 --- a/frontend/lsp.c
 +++ b/frontend/lsp.c
-@@ -29,7 +29,7 @@ struct Lsp {
+@@ -13,7 +13,7 @@ typedef struct Message { cJSON *json; struct Message *next; } Message;
+ // A file the server has open, and the edit count it last saw.
+ typedef struct {
+     char *path;
+-    unsigned long changes;
++    u64 changes;
+     int version;
+     Uint64 pending_since; /* when an unsent change was first noticed */
+     bool seen;
+@@ -29,14 +29,20 @@ struct Lsp {
  #else
      SDL_Process *process;
  #endif
@@ -813,7 +1153,31 @@ index 8961111..f1f15ec 100644
      SDL_Thread *reader;
      SDL_Mutex *lock;
      Message *first, *last;
-@@ -161,20 +161,59 @@ static int convert_column(const char *text, size_t length, int line, int col, bo
+     SDL_AtomicInt stopped;
+     char failure[256];
+-    char root[1024]; /* the folder ge runs in: absolute, forward slashes, ending in / */
+-    int next_id, init_id, definition_id, hover_id;
++    char cwd[1024];  /* the folder ge runs in, which relative paths start from */
++    char root[1024]; /* the project the server works on; both absolute, forward slashes, ending in / */
++    char message[512]; /* an error the server asked to show, until it is taken */
++    int next_id, init_id, definition_id, hover_id, completion_id;
++    bool completion_answered;
++    LspCompletion *completions; /* the last answer, until it is taken */
++    char completion_path[1024]; /* the file it was asked about */
++    int completion_count;
+     bool ready;
+     // The server counts columns in UTF-16 units (most characters 1, emoji and some rare ones 2)
+     // rather than in bytes as ge does. Servers that cannot choose always count this way.
+@@ -69,7 +75,7 @@ static bool is_absolute(const char *path) {
+ // Absolute, with forward slashes, so the same file always has the same name.
+ static void absolute(const Lsp *l, const char *path, char *out, size_t size) {
+     if (path[0]=='.' && (path[1]=='/' || path[1]=='\\')) path+=2;
+-    SDL_snprintf(out,size,"%s%s",is_absolute(path) ? "" : l->root,path);
++    SDL_snprintf(out,size,"%s%s",is_absolute(path) ? "" : l->cwd,path);
+     for (char *p=out; *p; p++) if (*p=='\\') *p='/';
+ }
+ 
+@@ -161,20 +167,59 @@ static int convert_column(const char *text, size_t length, int line, int col, bo
  // The server process --------------------------------------------------------------------------
  
  #ifdef _WIN32
@@ -859,7 +1223,7 @@ index 8961111..f1f15ec 100644
 +        wide[i]=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",server->args[i],strlen(server->args[i])+1);
 +        converted=wide[i]!=NULL;
 +        if (converted) room+=2*wcslen(wide[i])+3;
-     }
++    }
 +    wchar_t *line=converted ? SDL_malloc(room*sizeof *line) : NULL;
 +    if (line) {
 +        size_t n=0;
@@ -868,7 +1232,7 @@ index 8961111..f1f15ec 100644
 +            append_argument(line,&n,wide[i]);
 +        }
 +        line[n]=0;
-+    }
+     }
 +    for (int i=0; i<server->arg_count; i++) SDL_free(wide[i]);
 +    SDL_free(wide);
 +    if (!line) return SDL_SetError("Out of memory");
@@ -878,20 +1242,33 @@ index 8961111..f1f15ec 100644
 +    if (!CreatePipe(&in_read,&in_write,&security,0) || !CreatePipe(&out_read,&out_write,&security,0)) {
 +        if (in_read) { CloseHandle(in_read); CloseHandle(in_write); }
 +        SDL_free(line);
-+        return SDL_SetError("Windows error %lu",GetLastError());
++        return SDL_SetError("Windows error %" PRIu32,(u32)GetLastError());
 +    }
      SetHandleInformation(in_write,HANDLE_FLAG_INHERIT,0);
      SetHandleInformation(out_read,HANDLE_FLAG_INHERIT,0);
      // The server's own log goes nowhere.
-@@ -187,6 +226,7 @@ static bool spawn(Lsp *l, const LspServer *server) {
+@@ -186,14 +231,18 @@ static bool spawn(Lsp *l, const LspServer *server) {
+     start.hStdInput=in_read;
      start.hStdOutput=out_write;
      start.hStdError=nothing;
-     bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,NULL,&start,&proc);
+-    bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,NULL,&start,&proc);
++    // The server runs in its project's folder, where it looks for its settings and packages.
++    wchar_t *folder=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",l->root,strlen(l->root)+1);
++    bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,folder,&start,&proc);
++    SDL_free(folder);
 +    SDL_free(line);
      CloseHandle(in_read);
      CloseHandle(out_write);
      if (nothing!=INVALID_HANDLE_VALUE) CloseHandle(nothing);
-@@ -231,11 +271,9 @@ static void close_server(Lsp *l) {
+     if (!ok) {
+         CloseHandle(in_write);
+         CloseHandle(out_read);
+-        SDL_SetError("Windows error %lu",GetLastError());
++        SDL_SetError("Windows error %" PRIu32,(u32)GetLastError());
+         return false;
+     }
+     CloseHandle(proc.hThread);
+@@ -231,11 +280,10 @@ static void close_server(Lsp *l) {
  }
  #else
  static bool spawn(Lsp *l, const LspServer *server) {
@@ -902,16 +1279,95 @@ index 8961111..f1f15ec 100644
      SDL_PropertiesID props=SDL_CreateProperties();
 -    SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)args);
 +    SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)server->args);
++    SDL_SetStringProperty(props,SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,l->root);
      SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,SDL_PROCESS_STDIO_APP);
      SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,SDL_PROCESS_STDIO_APP);
      SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDERR_NUMBER,SDL_PROCESS_STDIO_NULL);
-@@ -394,11 +432,15 @@ Lsp *lsp_start(const LspServer *server) {
+@@ -275,7 +323,7 @@ static int SDLCALL read_messages(void *user) {
+         char *header_end=used ? SDL_strstr(buf,"\r\n\r\n") : NULL;
+         if (header_end) {
+             const char *field=SDL_strcasestr(buf,"Content-Length:");
+-            long length=field && field<header_end ? SDL_strtol(field+15,NULL,10) : -1;
++            i64 length=field && field<header_end ? (i64)SDL_strtoll(field+15,NULL,10) : -1;
+             size_t body=(size_t)(header_end-buf)+4;
+             if (length<0) break;
+             if (used>=body+(size_t)length) {
+@@ -349,14 +397,22 @@ static cJSON *document(const char *path) {
+ 
+ // Starting and stopping -------------------------------------------------------------------------
+ 
+-Lsp *lsp_start(const LspServer *server) {
++// A folder as the server is told it: forward slashes, ending in one.
++static void folder_name(char *out, size_t size, const char *dir) {
++    SDL_strlcpy(out,dir ? dir : "",size);
++    for (char *p=out; *p; p++) if (*p=='\\') *p='/';
++    size_t n=strlen(out);
++    if (n && out[n-1]!='/' && n+1<size) { out[n]='/'; out[n+1]=0; }
++}
++
++Lsp *lsp_start(const LspServer *server, const char *root) {
+     Lsp *l=SDL_calloc(1,sizeof *l);
+     if (!l) return NULL;
+     SDL_strlcpy(l->name,server->name,sizeof l->name);
+     char *dir=SDL_GetCurrentDirectory();
+-    SDL_strlcpy(l->root,dir ? dir : "",sizeof l->root);
++    folder_name(l->cwd,sizeof l->cwd,dir);
+     SDL_free(dir);
+-    for (char *p=l->root; *p; p++) if (*p=='\\') *p='/';
++    folder_name(l->root,sizeof l->root,root ? root : l->cwd);
+     if (!lsp_event) lsp_event=SDL_RegisterEvents(1);
+     if (!(l->lock=SDL_CreateMutex()) || !spawn(l,server)) {
+         SDL_snprintf(l->failure,sizeof l->failure,"%s did not start: %s",server->name,SDL_GetError());
+@@ -368,12 +424,18 @@ Lsp *lsp_start(const LspServer *server) {
+     }
+     cJSON *params=cJSON_CreateObject();
+     cJSON_AddNullToObject(params,"processId");
+-    char root[1024];
+-    SDL_strlcpy(root,l->root,sizeof root);
+-    size_t n=strlen(root);
+-    if (n>1 && root[n-1]=='/') root[n-1]=0;
+-    char *uri=uri_for(root);
++    char top[1024];
++    SDL_strlcpy(top,l->root,sizeof top);
++    size_t n=strlen(top);
++    if (n>1 && top[n-1]=='/') top[n-1]=0;
++    char *uri=uri_for(top);
+     cJSON_AddStringToObject(params,"rootUri",uri ? uri : "");
++    // The same folder as the one workspace folder; some servers, such as tailwindcss, need these.
++    cJSON *folder=cJSON_CreateObject();
++    cJSON_AddStringToObject(folder,"uri",uri ? uri : "");
++    const char *base=strrchr(top,'/');
++    cJSON_AddStringToObject(folder,"name",base && base[1] ? base+1 : top);
++    cJSON_AddItemToArray(cJSON_AddArrayToObject(params,"workspaceFolders"),folder);
+     SDL_free(uri);
+     cJSON *info=cJSON_AddObjectToObject(params,"clientInfo");
+     cJSON_AddStringToObject(info,"name","ge");
+@@ -382,8 +444,18 @@ Lsp *lsp_start(const LspServer *server) {
+     const char *encodings[]={"utf-8","utf-16"};
+     cJSON_AddItemToObject(cJSON_AddObjectToObject(caps,"general"),"positionEncodings",cJSON_CreateStringArray(encodings,2));
+     cJSON_AddItemToObject(caps,"offsetEncoding",cJSON_CreateStringArray(encodings,2));
++    cJSON *workspace=cJSON_AddObjectToObject(caps,"workspace");
++    cJSON_AddBoolToObject(workspace,"configuration",true);
++    cJSON_AddBoolToObject(workspace,"workspaceFolders",true);
++    cJSON_AddObjectToObject(cJSON_AddObjectToObject(caps,"window"),"showMessage");
+     cJSON *text=cJSON_AddObjectToObject(caps,"textDocument");
+     cJSON_AddObjectToObject(text,"publishDiagnostics");
++    // Completions as plain text: ge has no snippet placeholders to jump between.
++    cJSON *completion=cJSON_AddObjectToObject(text,"completion");
++    cJSON *item=cJSON_AddObjectToObject(completion,"completionItem");
++    cJSON_AddBoolToObject(item,"snippetSupport",false);
++    cJSON_AddBoolToObject(item,"labelDetailsSupport",true);
++    cJSON_AddBoolToObject(completion,"contextSupport",true);
+     cJSON_AddBoolToObject(cJSON_AddObjectToObject(text,"definition"),"linkSupport",true);
+     const char *formats[]={"plaintext"};
+     cJSON_AddItemToObject(cJSON_AddObjectToObject(text,"hover"),"contentFormat",cJSON_CreateStringArray(formats,1));
+@@ -394,11 +466,15 @@ Lsp *lsp_start(const LspServer *server) {
      return l;
  }
  
 -static void free_diagnostics(FileDiagnostics *f) {
 +// Every change to any list of diagnostics gets a new number.
-+static unsigned long last_stamp;
++static u64 last_stamp;
 +
 +void lsp_free_diagnostics(FileDiagnostics *f) {
      for (int i=0; i<f->count; i++) SDL_free(f->items[i].message);
@@ -922,7 +1378,7 @@ index 8961111..f1f15ec 100644
  }
  
  void lsp_stop(Lsp *l) {
-@@ -422,7 +464,7 @@ void lsp_stop(Lsp *l) {
+@@ -422,13 +498,14 @@ void lsp_stop(Lsp *l) {
          SDL_free(l->files[i].text);
      }
      for (int i=0; i<l->diagnostic_count; i++) {
@@ -931,7 +1387,14 @@ index 8961111..f1f15ec 100644
          SDL_free(l->diagnostics[i].path);
      }
      SDL_free(l->files);
-@@ -484,7 +526,7 @@ static void take_diagnostics(Lsp *l, const cJSON *params) {
+     SDL_free(l->diagnostics);
+     SDL_free(l->found_path);
+     SDL_free(l->hover);
++    lsp_free_completions(l->completions,l->completion_count);
+     if (l->lock) SDL_DestroyMutex(l->lock);
+     SDL_free(l);
+ }
+@@ -484,7 +561,7 @@ static void take_diagnostics(Lsp *l, const cJSON *params) {
      path_from_uri(uri->valuestring,path,sizeof path);
      FileDiagnostics *f=diagnostics_for(l,path,true);
      if (!f) return;
@@ -940,7 +1403,200 @@ index 8961111..f1f15ec 100644
      const Synced *file=l->utf16 ? synced(l,path) : NULL;
      int n=cJSON_GetArraySize(list);
      if (!n || !(f->items=SDL_calloc((size_t)n,sizeof *f->items))) return;
-@@ -741,7 +783,7 @@ void lsp_forget_unseen(Lsp *l) {
+@@ -527,12 +604,12 @@ static void take_definition(Lsp *l, const cJSON *result) {
+     char path[1024];
+     path_from_uri(uri->valuestring,path,sizeof path);
+     // Inside ge's folder, use the short name, as the explorer and search do.
+-    size_t root=strlen(l->root);
++    size_t cwd=strlen(l->cwd);
+     const char *shown=path;
+ #ifdef _WIN32
+-    if (!SDL_strncasecmp(path,l->root,root)) shown=path+root;
++    if (!SDL_strncasecmp(path,l->cwd,cwd)) shown=path+cwd;
+ #else
+-    if (!strncmp(path,l->root,root)) shown=path+root;
++    if (!strncmp(path,l->cwd,cwd)) shown=path+cwd;
+ #endif
+     SDL_free(l->found_path);
+     if (!(l->found_path=SDL_strdup(shown))) return;
+@@ -612,6 +689,135 @@ static void take_hover(Lsp *l, const cJSON *result) {
+     } else add_hover(&l->hover,contents);
+ }
+ 
++void lsp_free_completions(LspCompletion *items, int count) {
++    for (int i=0; i<count; i++) {
++        SDL_free(items[i].label);
++        SDL_free(items[i].insert);
++        SDL_free(items[i].filter);
++        SDL_free(items[i].detail);
++        SDL_free(items[i].sort);
++    }
++    SDL_free(items);
++}
++
++static const char *string_field(const cJSON *object, const char *name) {
++    const cJSON *item=cJSON_GetObjectItemCaseSensitive(object,name);
++    return cJSON_IsString(item) ? item->valuestring : NULL;
++}
++
++// Servers may send snippets even when told not to: $1, ${2:name} and $0 become plain text.
++static void strip_snippet(char *text) {
++    char *out=text;
++    for (char *c=text; *c; c++) {
++        if (*c=='\\' && c[1]) { *out++=*++c; continue; }
++        if (*c=='$' && SDL_isdigit((unsigned char)c[1])) { while (SDL_isdigit((unsigned char)c[1])) c++; continue; }
++        if (*c=='$' && c[1]=='{') {
++            c+=2;
++            while (SDL_isdigit((unsigned char)*c)) c++;
++            if (*c==':') c++;
++            else if (*c=='|') { /* a choice: keep the first one */
++                c++;
++                while (*c && *c!=',' && *c!='|') *out++=*c++;
++                while (*c && *c!='}') c++;
++            }
++            c--;
++            continue;
++        }
++        if (*c=='}') continue;
++        *out++=*c;
++    }
++    *out=0;
++}
++
++static int by_sort(const void *a, const void *b) {
++    const LspCompletion *x=a, *y=b;
++    int order=strcmp(x->sort,y->sort);
++    return order ? order : strcmp(x->label,y->label);
++}
++
++// The answer is a list of items, or {isIncomplete, items}.
++static void take_completion(Lsp *l, const cJSON *result) {
++    l->completion_answered=true;
++    lsp_free_completions(l->completions,l->completion_count);
++    l->completions=NULL;
++    l->completion_count=0;
++    const cJSON *items=cJSON_IsArray(result) ? result : cJSON_GetObjectItemCaseSensitive(result,"items");
++    int n=cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
++    if (!n || !(l->completions=SDL_calloc((size_t)n,sizeof *l->completions))) return;
++    const cJSON *item;
++    cJSON_ArrayForEach(item,items) {
++        const char *label=string_field(item,"label");
++        if (!label || !*label) continue;
++        LspCompletion *c=&l->completions[l->completion_count];
++        c->line=-1;
++        // What goes in: the edit's text, else insertText, else the label.
++        const cJSON *edit=cJSON_GetObjectItemCaseSensitive(item,"textEdit");
++        const char *insert=string_field(edit,"newText");
++        const cJSON *range=cJSON_GetObjectItemCaseSensitive(edit,"range");
++        if (!range) range=cJSON_GetObjectItemCaseSensitive(edit,"insert"); /* an InsertReplaceEdit */
++        if (range) {
++            read_position(range,"start",&c->line,&c->col);
++            const Synced *file=l->utf16 ? synced(l,l->completion_path) : NULL;
++            if (file) c->col=convert_column(file->text,file->length,c->line,c->col,false);
++        }
++        if (!insert) insert=string_field(item,"insertText");
++        if (!insert) insert=label;
++        const char *filter=string_field(item,"filterText");
++        const char *sort=string_field(item,"sortText");
++        const cJSON *details=cJSON_GetObjectItemCaseSensitive(item,"labelDetails");
++        const char *detail=string_field(item,"detail");
++        if (!detail) detail=string_field(details,"description");
++        if (!detail) detail=string_field(details,"detail");
++        c->label=SDL_strdup(label);
++        c->insert=SDL_strdup(insert);
++        c->filter=SDL_strdup(filter ? filter : label);
++        c->sort=SDL_strdup(sort ? sort : label);
++        c->detail=detail && *detail ? SDL_strdup(detail) : NULL;
++        if (!c->label || !c->insert || !c->filter || !c->sort) {
++            lsp_free_completions(c,1);
++            memset(c,0,sizeof *c);
++            continue;
++        }
++        if (number(item,"insertTextFormat")==2) strip_snippet(c->insert);
++        if (c->detail) c->detail[strcspn(c->detail,"\r\n")]=0;
++        l->completion_count++;
++    }
++    SDL_qsort(l->completions,(size_t)l->completion_count,sizeof *l->completions,by_sort);
++}
++
++// A server's request. Those ge cannot answer get an empty result; the settings ones get what
++// the protocol expects, since some servers fail on anything else.
++static void answer(Lsp *l, const cJSON *id, const char *method, const cJSON *params) {
++    cJSON *reply=cJSON_CreateObject();
++    cJSON_AddItemToObject(reply,"id",cJSON_Duplicate(id,true));
++    if (!strcmp(method,"workspace/configuration")) {
++        // One setting for each item asked about; ge has none, so each is null.
++        cJSON *list=cJSON_AddArrayToObject(reply,"result");
++        int n=cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(params,"items"));
++        for (int i=0; i<n; i++) cJSON_AddItemToArray(list,cJSON_CreateNull());
++    } else if (!strcmp(method,"workspace/workspaceFolders")) {
++        char top[1024];
++        SDL_strlcpy(top,l->root,sizeof top);
++        size_t n=strlen(top);
++        if (n>1 && top[n-1]=='/') top[n-1]=0;
++        char *uri=uri_for(top);
++        cJSON *folder=cJSON_CreateObject();
++        cJSON_AddStringToObject(folder,"uri",uri ? uri : "");
++        const char *base=strrchr(top,'/');
++        cJSON_AddStringToObject(folder,"name",base && base[1] ? base+1 : top);
++        cJSON_AddItemToArray(cJSON_AddArrayToObject(reply,"result"),folder);
++        SDL_free(uri);
++    } else cJSON_AddNullToObject(reply,"result");
++    send(l,reply);
++}
++
++char *lsp_take_message(Lsp *l) {
++    if (!*l->message) return NULL;
++    char *text=SDL_strdup(l->message);
++    *l->message=0;
++    return text;
++}
++
+ bool lsp_poll(Lsp *l) {
+     if (!l->lock) return false;
+     SDL_LockMutex(l->lock);
+@@ -624,20 +830,32 @@ bool lsp_poll(Lsp *l) {
+         const cJSON *id=cJSON_GetObjectItemCaseSensitive(json,"id");
+         const cJSON *method=cJSON_GetObjectItemCaseSensitive(json,"method");
+         const cJSON *params=cJSON_GetObjectItemCaseSensitive(json,"params");
+-        if (cJSON_IsString(method) && id) {
+-            // The server asks something ge does not offer: answer with nothing.
+-            cJSON *reply=cJSON_CreateObject();
+-            cJSON_AddItemToObject(reply,"id",cJSON_Duplicate(id,true));
+-            cJSON_AddNullToObject(reply,"result");
+-            send(l,reply);
+-        } else if (cJSON_IsString(method)) {
++        if (cJSON_IsString(method) && id) answer(l,id,method->valuestring,params);
++        else if (cJSON_IsString(method)) {
+             if (!strcmp(method->valuestring,"textDocument/publishDiagnostics")) {
+                 take_diagnostics(l,params);
+                 changed=true;
++            } else if (!strcmp(method->valuestring,"window/showMessage") && number(params,"type")==1) {
++                // Errors only: servers send information and warnings this way too.
++                const char *text=string_field(params,"message");
++                SDL_snprintf(l->message,sizeof l->message,"%s: %s",l->name,text ? text : "error");
++                l->message[strcspn(l->message,"\r\n")]=0;
++                changed=true;
+             }
+         } else if (cJSON_IsNumber(id)) {
+             const cJSON *result=cJSON_GetObjectItemCaseSensitive(json,"result");
+-            if (id->valueint==l->init_id) {
++            const cJSON *error=cJSON_GetObjectItemCaseSensitive(json,"error");
++            if (id->valueint==l->init_id && error) {
++                // The server is running but refused to start work, such as when it cannot find
++                // something it needs. It is no use after that, so it counts as stopped.
++                const char *why=string_field(error,"message");
++                SDL_snprintf(l->failure,sizeof l->failure,"%s could not start: %s",l->name,why ? why : "unknown error");
++                l->failure[strcspn(l->failure,"\r\n")]=0;
++                changed=true;
++            } else if (id->valueint==l->completion_id) {
++                take_completion(l,result);
++                changed=true;
++            } else if (id->valueint==l->init_id) {
+                 // The server says how it counts columns: positionEncoding is the standard answer,
+                 // offsetEncoding is clangd's older one. Without either it counts UTF-16 units.
+                 const cJSON *caps=cJSON_GetObjectItemCaseSensitive(result,"capabilities");
+@@ -741,7 +959,7 @@ void lsp_forget_unseen(Lsp *l) {
              call(l,0,"textDocument/didClose",params);
          }
          FileDiagnostics *gone=diagnostics_for(l,f->path,false);
@@ -949,15 +1605,44 @@ index 8961111..f1f15ec 100644
          SDL_free(f->path);
          SDL_free(f->text);
      }
+@@ -787,6 +1005,28 @@ bool lsp_hover(Lsp *l, const char *path, int line, int col) {
+     return true;
+ }
+ 
++bool lsp_completion(Lsp *l, const char *path, int line, int col) {
++    int id=ask_at(l,"textDocument/completion",path,line,col);
++    if (!id) return false;
++    l->completion_answered=false;
++    l->completion_id=id;
++    absolute(l,path,l->completion_path,sizeof l->completion_path);
++    return true;
++}
++
++// Completions come with UTF-16 columns from some servers; ge wants bytes.
++LspCompletion *lsp_take_completion(Lsp *l, bool *answered, int *count) {
++    *answered=l->completion_answered;
++    *count=0;
++    if (!l->completion_answered) return NULL;
++    l->completion_answered=false;
++    LspCompletion *items=l->completions;
++    *count=l->completion_count;
++    l->completions=NULL;
++    l->completion_count=0;
++    return items;
++}
++
+ char *lsp_take_hover(Lsp *l, bool *answered) {
+     *answered=l->hover_answered;
+     if (!l->hover_answered) return NULL;
 diff --git a/frontend/lsp.h b/frontend/lsp.h
-index e5380af..0846bcb 100644
+index e5380af..ec13356 100644
 --- a/frontend/lsp.h
 +++ b/frontend/lsp.h
-@@ -15,8 +15,12 @@ typedef struct {
+@@ -15,14 +15,19 @@ typedef struct {
      char *path;
      Diagnostic *items;
      int count, errors, warnings;
-+    unsigned long stamp; /* new each time the list changes, so a copy can tell it is out of date */
++    u64 stamp; /* new each time the list changes, so a copy can tell it is out of date */
  } FileDiagnostics;
  
 +// Free the list's items and messages (not the path or the struct itself).
@@ -966,11 +1651,44 @@ index e5380af..0846bcb 100644
  typedef struct Lsp Lsp;
  
  // Posted when a server has sent something, to wake the main loop.
+ extern Uint32 lsp_event;
+ 
+-Lsp *lsp_start(const LspServer *server);
++// root is the project folder, or NULL for the folder ge runs in.
++Lsp *lsp_start(const LspServer *server, const char *root);
+ void lsp_stop(Lsp *l);
+ const char *lsp_failure(Lsp *l); /* why the server stopped, or NULL while it runs */
+ // Handle what the server sent. True when something on screen may have changed.
+@@ -45,5 +50,24 @@ bool lsp_hover(Lsp *l, const char *path, int line, int col);
+ // The answer, once it has come (answered is then true). The caller frees the text with SDL_free;
+ // it is NULL when the server had nothing to say.
+ char *lsp_take_hover(Lsp *l, bool *answered);
++// A suggestion for the text at the cursor, from textDocument/completion.
++typedef struct {
++    char *label;    /* shown in the list */
++    char *insert;   /* what goes in its place */
++    char *filter;   /* what the typed text is matched against */
++    char *detail;   /* a type or signature, or NULL */
++    char *sort;     /* the server's order */
++    int line, col;  /* 0-based, columns in bytes: where the text it replaces starts; line -1 for no place given */
++} LspCompletion;
++
++// Ask for suggestions at a 0-based line and byte column.
++bool lsp_completion(Lsp *l, const char *path, int line, int col);
++// The answer, once it has come (answered is then true), in the server's order. The caller frees it
++// with lsp_free_completions. NULL with answered set means the server had none.
++LspCompletion *lsp_take_completion(Lsp *l, bool *answered, int *count);
++void lsp_free_completions(LspCompletion *items, int count);
++// An error the server asked ge to show (window/showMessage), once; the caller frees it with SDL_free.
++char *lsp_take_message(Lsp *l);
++
+ // Tell the server a file was saved; some run their full checks only then.
+ void lsp_saved(Lsp *l, const char *path);
 diff --git a/frontend/main.c b/frontend/main.c
-index c43dd5f..8086c8a 100644
+index c43dd5f..a738f51 100644
 --- a/frontend/main.c
 +++ b/frontend/main.c
-@@ -18,6 +18,17 @@ typedef struct { char *path; int line, col; } Jump;
+@@ -18,6 +18,29 @@ typedef struct { char *path; int line, col; } Jump;
  typedef struct { char *text; bool printable; } Step;
  typedef struct { Step *steps; int count, capacity; } Macro;
  
@@ -982,13 +1700,25 @@ index c43dd5f..8086c8a 100644
 +    bool reported;          /* its failure has been shown once */
 +    bool asked_definition;  /* waiting for its answer to the last gd */
 +    bool asked_hover;       /* and to the last K */
++    bool asked_completion;  /* and to the last Ctrl+x */
++    bool used;              /* an open file needed it the last time servers were looked at */
 +    char *hover;            /* its hover answer, kept until every server asked has answered */
++    char root[1024];        /* the project folder it was started in */
++    Uint64 idle_since;      /* when the last file that needed it closed; zero while one is open */
 +} ServerSlot;
++
++// Where a server's root_markers were last looked for: a folder, and the project folder found
++// above it, or "" for none. Looking costs a trip to the disk for every marker and every folder
++// up to the drive, so it is done once per folder rather than every frame.
++typedef struct { int server; char *dir, *root; } RootCache;
++
++// What a language server can be asked about the cursor.
++typedef enum { ASK_DEFINITION, ASK_HOVER, ASK_COMPLETION } Question;
 +
  typedef struct {
      Workspace ws;
      Keymap map;
-@@ -36,12 +47,10 @@ typedef struct {
+@@ -36,12 +59,13 @@ typedef struct {
      unsigned change_panel;   /* the id of the pane the current command started in */
      Edit *change_from;
      bool repeating, interface_key;
@@ -996,6 +1726,9 @@ index c43dd5f..8086c8a 100644
 -    bool reported[MAX_SERVERS];  /* a failure has been shown once */
 +    ServerSlot *servers;       /* one for each server in init.lua, in its order */
 +    int server_slots;
++    RootCache *roots;
++    int root_count, root_capacity;
++    unsigned completion_from;  /* the pane that asked language servers for suggestions */
      unsigned definition_from;  /* the id of the pane that asked for a definition, until it is answered */
 -    int definition_server;
      unsigned hover_from;       /* the same for a hover card */
@@ -1003,7 +1736,7 @@ index c43dd5f..8086c8a 100644
      bool in_binding;           /* a key's Lua function is running */
      bool reload_later;         /* reload init.lua once that function returns */
      CommandHistory lua_history;
-@@ -103,6 +112,7 @@ static bool poll_terminals(App *a) {
+@@ -103,6 +127,7 @@ static bool poll_terminals(App *a) {
  
  // Returns true while something needs regular polling.
  static bool language_servers(App *a);
@@ -1011,7 +1744,7 @@ index c43dd5f..8086c8a 100644
  static void lua_api(lua_State *L, void *user);
  static void act(App *a, Command cmd, const char *name, bool printable);
  static void run_binding(App *a, int ref);
-@@ -271,7 +281,17 @@ static bool discard(App *a) {
+@@ -271,7 +296,17 @@ static bool discard(App *a) {
      return answer==2 ? save(a,p->path) : answer==1;
  }
  
@@ -1029,7 +1762,7 @@ index c43dd5f..8086c8a 100644
      forget_highlight(p);
      if (p->kind==PANEL_EXPLORER) clear_explorer(&p->explorer);
      if (p->kind==PANEL_TERMINAL) terminal_close(p->terminal);
-@@ -518,8 +538,10 @@ static bool reload_map(App *a) {
+@@ -518,8 +553,10 @@ static bool reload_map(App *a) {
      // The old init.lua's functions go with it, and so does any popup they made.
      if (a->view.popup.kind==POPUP_LUA) popup_close(&a->view.popup);
      if (a->view.search.mode==COMMAND_PALETTE) search_reset(&a->view.search);
@@ -1040,7 +1773,69 @@ index c43dd5f..8086c8a 100644
      a->view.config_serial++;
      activate_settings(&a->map,apply_live_setting,a);
      set_tab_width(next.tab_width);
-@@ -1906,7 +1928,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
+@@ -1645,9 +1682,14 @@ static void dispatch_key(App *a, const char *name, bool printable) {
+     act(a,cmd,name,printable);
+ }
+ 
+-// Ctrl+x: offer the words in open files that start with what is typed before the cursor.
++static bool ask_servers(App *a, Question question, bool quiet);
++
++// Ctrl+x: offer what the language servers suggest at the cursor, then the words in open files
++// that start with what is typed before it. The words show at once; the servers' suggestions go
++// in ahead of them as they answer.
+ static void open_completion(App *a) {
+     Panel *p=panel(a);
++    Completion *c=&a->view.completion;
+     const Document *d=&p->editor.doc;
+     size_t cursor=p->editor.caret.cursor, start=completion_start(d,cursor);
+     const Document *others[MAX_TABS*MAX_PANES];
+@@ -1657,8 +1699,13 @@ static void open_completion(App *a) {
+             Panel *q=&a->ws.pages[i].panels[j];
+             if (q->kind==PANEL_EDITOR && q!=p) others[count++]=&q->editor.doc;
+         }
+-    if (!completion_open(&a->view.completion,p->id,d,start,cursor,others,count))
++    completion_open(c,p->id,d,start,cursor,others,count);
++    c->waiting=ask_servers(a,ASK_COMPLETION,true);
++    a->completion_from=c->waiting ? p->id : 0;
++    if (!c->count && !c->waiting) {
++        completion_close(c);
+         SDL_strlcpy(a->view.hint,"No words to complete",sizeof a->view.hint);
++    }
+ }
+ 
+ static bool word_text(const char *text) {
+@@ -1678,16 +1725,26 @@ static void dispatch(App *a, const char *name, bool printable) {
+     if (!c->panel) { dispatch_key(a,name,printable); return; }
+     const char *token=printable && !strcmp(name," ") ? "Space" : printable && !strcmp(name,",") ? "Comma" : name;
+     Editor *e=&p->editor;
+-    switch (lookup(&a->map,S_COMPLETE,INSERT,token)) {
++    // While the list is empty, waiting for servers, its keys do what they always do.
++    switch (c->count ? lookup(&a->map,S_COMPLETE,INSERT,token) : NONE) {
+     case COMPLETE: case MOVE_DOWN: c->selected=(c->selected+1)%c->count; return;
+     case MOVE_UP: c->selected=(c->selected+c->count-1)%c->count; return;
+-    case ACCEPT:
+-        if (!replace(e,c->start,e->caret.cursor,c->words[c->selected])) error(a,"Out of memory.");
++    case ACCEPT: {
++        const Choice *chosen=&c->items[c->selected];
++        if (!replace(e,SDL_min(chosen->start,e->caret.cursor),e->caret.cursor,choice_text(chosen))) error(a,"Out of memory.");
+         completion_close(c);
++        a->completion_from=0;
+         return;
++    }
+     default: break;
+     }
+-    if (!printable || !word_text(name)) {
++    // Server suggestions can hold more than a word, such as bg-red-500 or ../path, so with
++    // any in the list every character but a space narrows it.
++    bool servers=c->waiting;
++    for (int i=0;i<c->count && !servers;i++) servers=c->items[i].server;
++    bool narrows=printable && (word_text(name) || (servers && !SDL_isspace((unsigned char)*name)));
++    if (!narrows) {
++        a->completion_from=0;
+         completion_close(c);
+         dispatch_key(a,name,printable);
+         return;
+@@ -1906,7 +1963,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
      if (scope!=S_FILE && !terminal_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
          (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
      if (cmd==NONE && printable && m->mode==INSERT) {
@@ -1049,7 +1844,7 @@ index c43dd5f..8086c8a 100644
          return;
      }
      if (cmd<COMMAND_LINE) {
-@@ -1915,6 +1937,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
+@@ -1915,6 +1972,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
                                   (cmd>=MATCH_PAIR && cmd<=PARAGRAPH_DOWN));
          m->rows=visible_rows(&a->view,t->boxes[t->focus]);
          m->auto_indent=a->map.auto_indent;
@@ -1057,7 +1852,7 @@ index c43dd5f..8086c8a 100644
          if (!execute(m,e,cmd)) error(a,"Out of memory.");
          if (cmd==UNDO_EDIT || cmd==REDO_EDIT || cmd==OTHER_BRANCH) a->change_from=e->current;
          if (far && e->caret.cursor!=pos) push_jump(a,pos);
-@@ -2800,20 +2823,74 @@ static void run_binding(App *a, int ref) {
+@@ -2800,75 +2858,228 @@ static void run_binding(App *a, int ref) {
  
  // Language servers -------------------------------------------------------------------------------
  
@@ -1090,34 +1885,95 @@ index c43dd5f..8086c8a 100644
 +    return NULL;
 +}
 +
++static void forget_roots(App *a) {
++    for (int i=0; i<a->root_count; i++) {
++        SDL_free(a->roots[i].dir);
++        SDL_free(a->roots[i].root);
++    }
++    SDL_free(a->roots);
++    a->roots=NULL;
++    a->root_count=a->root_capacity=0;
++}
++
++// The nearest folder at or above the file's own that holds one of the server's root_markers,
++// such as tailwind.config.js. NULL when there is none: the server has nothing to do with the
++// file. A server without markers works on every file it handles, from the folder ge runs in ("").
++static const char *server_root(App *a, int s, const char *path) {
++    const LspServer *server=a->map.servers[s];
++    if (!server->marker_count) return "";
++    for (int i=0; i<a->root_count; i++)
++        if (a->roots[i].server==s && !strcmp(a->roots[i].dir,path)) return *a->roots[i].root ? a->roots[i].root : NULL;
++    char *folder=absolute_path(path), *found=NULL;
++    for (char *p=folder; p && *p; p++) if (*p=='\\') *p='/';
++    // Each step up cuts the last name off; the drive or / is the last folder tried.
++    while (folder && !found) {
++        char *slash=strrchr(folder,'/');
++        if (!slash) break;
++        slash[1]=0;
++        for (int m=0; m<server->marker_count && !found; m++) {
++            char *candidate=NULL;
++            if (SDL_asprintf(&candidate,"%s%s",folder,server->markers[m])<0) break;
++            if (path_exists(candidate)) found=SDL_strdup(folder);
++            SDL_free(candidate);
++        }
++        *slash=0;
++        if (!strchr(folder,'/')) break;
++    }
++    SDL_free(folder);
++    if (a->root_count==a->root_capacity) {
++        int capacity=a->root_capacity ? 2*a->root_capacity : 16;
++        RootCache *grown=SDL_realloc(a->roots,(size_t)capacity*sizeof *grown);
++        if (!grown) { SDL_free(found); return NULL; }
++        a->roots=grown;
++        a->root_capacity=capacity;
++    }
++    char *dir=SDL_strdup(path), *root=found ? found : SDL_strdup("");
++    if (!dir || !root) { SDL_free(dir); SDL_free(root); return NULL; }
++    a->roots[a->root_count++]=(RootCache){s,dir,root};
++    return *root ? root : NULL;
++}
++
++// The language as server s names it, when s is for this file: it handles the language and,
++// if it has root_markers, the file is inside such a project. Otherwise NULL.
++static const char *server_for_file(App *a, int s, const char *language, const char *path, const char **root) {
++    const char *named=server_handles(a,s,language);
++    const char *found=named ? server_root(a,s,path) : NULL;
++    if (root) *root=found;
++    return found ? named : NULL;
++}
++
++static void clear_slot(ServerSlot *slot) {
++    lsp_stop(slot->lsp);
++    SDL_free(slot->hover);
++    *slot=(ServerSlot){0};
++}
++
 +// Stop every server and make one empty slot for each server init.lua now lists. Questions in
 +// flight are dropped; panes notice their copies of the old errors are stale and let them go.
 +static void reset_servers(App *a) {
-+    for (int s=0; s<a->server_slots; s++) {
-+        lsp_stop(a->servers[s].lsp);
-+        SDL_free(a->servers[s].hover);
-+    }
++    for (int s=0; s<a->server_slots; s++) clear_slot(&a->servers[s]);
 +    SDL_free(a->servers);
++    forget_roots(a);
 +    a->server_slots=0;
-+    a->definition_from=a->hover_from=0;
++    a->definition_from=a->hover_from=a->completion_from=0;
 +    a->servers=a->map.server_count ? SDL_calloc((size_t)a->map.server_count,sizeof *a->servers) : NULL;
 +    if (a->servers) a->server_slots=a->map.server_count;
 +    for (int t=0; t<a->ws.count; t++)
 +        for (int i=0; i<a->ws.pages[t].layout.count; i++) drop_diagnostics(&a->ws.pages[t].panels[i]);
 +}
 +
-+// Bring a pane's copy of its file's errors up to date with every server that handles the file.
++// Bring a pane's copy of its file's errors up to date with every server for the file.
 +// The copy is rebuilt only when one of their lists has changed since it was made.
 +static void refresh_diagnostics(App *a, Panel *p, const char *language) {
 +    const FileDiagnostics *found[64];
 +    int count=0, total=0;
-+    unsigned long key=0;
++    u64 key=0;
 +    for (int s=0; language && s<a->server_slots; s++) {
 +        Lsp *l=a->servers[s].lsp;
-+        const FileDiagnostics *f=l && server_handles(a,s,language) ? lsp_diagnostics(l,p->path) : NULL;
++        const FileDiagnostics *f=l && server_for_file(a,s,language,p->path,NULL) ? lsp_diagnostics(l,p->path) : NULL;
 +        if (!f) continue;
 +        // Mix in which server it was and its list's stamp; stamps never repeat.
-+        key=(key^(unsigned long)(s+1))*1000003ul^f->stamp;
++        key=(key^(u64)(s+1))*UINT64_C(1000003)^f->stamp;
 +        if (f->count && count<(int)SDL_arraysize(found)) {
 +            found[count++]=f;
 +            total+=f->count;
@@ -1143,8 +1999,17 @@ index c43dd5f..8086c8a 100644
 +    a->redraw=true;
  }
  
- // Start servers for open files, send them changes, and take in what they found.
-@@ -2823,52 +2900,70 @@ static bool language_servers(App *a) {
+-// Start servers for open files, send them changes, and take in what they found.
+-// True while changes wait to be sent, so the main loop keeps ticking.
++// A server no open file has needed for this long is stopped. It starts again when one does.
++enum { SERVER_IDLE_MS=60000 };
++
++// Start the servers that open files need, send them changes, and take in what they found.
++// Servers start only for files they are for, so a project without Tailwind never starts
++// tailwindcss. True while changes wait to be sent, so the main loop keeps ticking.
+ static bool language_servers(App *a) {
+     bool busy=false, changed=false;
++    for (int s=0; s<a->server_slots; s++) a->servers[s].used=false;
      for (int t=0;t<a->ws.count;t++)
          for (int i=0;i<a->ws.pages[t].layout.count;i++) {
              Panel *p=&a->ws.pages[t].panels[i];
@@ -1155,25 +2020,40 @@ index c43dd5f..8086c8a 100644
 -            if (a->servers[s]) lsp_sync(a->servers[s],p->path,language,&p->editor.doc,false);
 +            const char *language=p->kind==PANEL_EDITOR ? file_language(a,p->path) : NULL;
 +            for (int s=0; language && s<a->server_slots; s++) {
-+                const char *named=server_handles(a,s,language);
++                const char *root;
++                const char *named=server_for_file(a,s,language,p->path,&root);
 +                if (!named) continue;
 +                ServerSlot *slot=&a->servers[s];
-+                if (!slot->lsp) slot->lsp=lsp_start(a->map.servers[s]);
++                slot->used=true;
++                if (!slot->lsp) {
++                    slot->lsp=lsp_start(a->map.servers[s],*root ? root : NULL);
++                    SDL_strlcpy(slot->root,root,sizeof slot->root);
++                }
 +                if (slot->lsp) lsp_sync(slot->lsp,p->path,named,&p->editor.doc,false);
 +            }
          }
 -    for (int s=0;s<MAX_SERVERS;s++) {
 -        Lsp *l=a->servers[s];
++    Uint64 now=SDL_GetTicks();
 +    for (int s=0;s<a->server_slots;s++) {
 +        ServerSlot *slot=&a->servers[s];
 +        Lsp *l=slot->lsp;
          if (!l) continue;
++        if (!slot->used) {
++            if (!slot->idle_since) slot->idle_since=now;
++            else if (now-slot->idle_since>=SERVER_IDLE_MS) { clear_slot(slot); continue; }
++        } else slot->idle_since=0;
          lsp_forget_unseen(l);
          changed|=lsp_poll(l);
          busy|=lsp_busy(l);
          const char *failure=lsp_failure(l);
 -        if (failure && !a->reported[s]) {
 -            a->reported[s]=true;
++        char *message=lsp_take_message(l);
++        if (message) {
++            error(a,message);
++            SDL_free(message);
++        }
 +        if (failure && !slot->reported) {
 +            slot->reported=true;
              error(a,failure);
@@ -1194,9 +2074,9 @@ index c43dd5f..8086c8a 100644
  
 -// The focused file's server, brought up to date, and the cursor's 0-based line and byte column.
 -static Lsp *server_at_cursor(App *a, int *server, int *line, int *col) {
-+// Ask every running server that handles the focused file. ask is lsp_definition or lsp_hover;
-+// asked picks which flag in each slot to set. False, with a hint shown, when none could be asked.
-+static bool ask_servers(App *a, bool (*ask)(Lsp *, const char *, int, int), bool definition) {
++// Ask every running server for the focused file. False, with a hint shown unless quiet,
++// when none could be asked.
++static bool ask_servers(App *a, Question question, bool quiet) {
      Panel *p=panel(a);
 -    const char *language;
 -    int s=p->kind==PANEL_EDITOR ? server_for(a,p->path,&language) : -1;
@@ -1217,22 +2097,22 @@ index c43dd5f..8086c8a 100644
 +    const char *failure=NULL;
 +    for (int s=0; s<a->server_slots; s++) {
 +        ServerSlot *slot=&a->servers[s];
-+        const char *named=server_handles(a,s,language);
++        const char *named=server_for_file(a,s,language,p->path,NULL);
 +        if (!named) continue;
 +        handled++;
 +        Lsp *l=slot->lsp;
 +        if (!l || lsp_failure(l)) { if (l) failure=lsp_failure(l); continue; }
 +        // The server must see the latest text before it can answer about it.
 +        lsp_sync(l,p->path,named,d,true);
-+        bool *flag=definition ? &slot->asked_definition : &slot->asked_hover;
-+        *flag=ask(l,p->path,line,col);
-+        if (!definition) {
++        if (question==ASK_DEFINITION) asked+=slot->asked_definition=lsp_definition(l,p->path,line,col);
++        else if (question==ASK_COMPLETION) asked+=slot->asked_completion=lsp_completion(l,p->path,line,col);
++        else {
 +            SDL_free(slot->hover);
 +            slot->hover=NULL;
++            asked+=slot->asked_hover=lsp_hover(l,p->path,line,col);
 +        }
-+        asked+=*flag;
 +    }
-+    if (asked) return true;
++    if (asked || quiet) return asked>0;
 +    if (!handled) SDL_strlcpy(a->view.hint,"No language server for this file",sizeof a->view.hint);
 +    else if (failure) error(a,failure);
 +    else SDL_strlcpy(a->view.hint,"The language server is still starting",sizeof a->view.hint);
@@ -1240,20 +2120,20 @@ index c43dd5f..8086c8a 100644
  }
  
  // Alt+j / Alt+k: the next or previous error or warning in this file, going round at the ends.
-@@ -2879,10 +2974,10 @@ static void goto_problem(App *a, bool next) {
+@@ -2879,10 +3090,10 @@ static void goto_problem(App *a, bool next) {
      size_t cursor=p->editor.caret.cursor;
      int line=line_of(d,cursor), col=(int)(cursor-line_start(d,cursor));
      // Positions as one number, so "after the cursor" is a single comparison.
 -    long here=(long)line*100000+col, best=-1, wrap=-1;
-+    long long here=(long long)line*100000+col, best=-1, wrap=-1;
++    i64 here=(i64)line*100000+col, best=-1, wrap=-1;
      for (int i=0; f && i<f->count; i++) {
          if (f->items[i].severity>2) continue;
 -        long at=(long)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
-+        long long at=(long long)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
++        i64 at=(i64)f->items[i].line*100000+SDL_min(f->items[i].col,99999);
          bool ahead=next ? at>here : at<here;
          bool closer=best<0 || (next ? at<best : at>best);
          bool further=wrap<0 || (next ? at<wrap : at>wrap);
-@@ -2898,73 +2993,92 @@ static void goto_problem(App *a, bool next) {
+@@ -2898,73 +3109,140 @@ static void goto_problem(App *a, bool next) {
      normalize(&a->view.modal,&p->editor);
  }
  
@@ -1268,7 +2148,7 @@ index c43dd5f..8086c8a 100644
 -    lsp_saved(l,p->path);
 +    const char *language=file_language(a,p->path);
 +    for (int s=0; s<a->server_slots; s++) {
-+        const char *named=server_handles(a,s,language);
++        const char *named=server_for_file(a,s,language,p->path,NULL);
 +        Lsp *l=named ? a->servers[s].lsp : NULL;
 +        if (!l || lsp_failure(l)) continue;
 +        lsp_sync(l,p->path,named,&p->editor.doc,true);
@@ -1287,7 +2167,7 @@ index c43dd5f..8086c8a 100644
 -    }
 -    a->definition_from=panel(a)->id;
 -    a->definition_server=s;
-+    if (ask_servers(a,lsp_definition,true)) a->definition_from=panel(a)->id;
++    if (ask_servers(a,ASK_DEFINITION,false)) a->definition_from=panel(a)->id;
  }
  
  // K: ask what the name under the cursor is, for a card beside it.
@@ -1301,7 +2181,7 @@ index c43dd5f..8086c8a 100644
 -    }
 -    a->hover_from=panel(a)->id;
 -    a->hover_server=s;
-+    if (ask_servers(a,lsp_hover,false)) a->hover_from=panel(a)->id;
++    if (ask_servers(a,ASK_HOVER,false)) a->hover_from=panel(a)->id;
  }
  
 -// Show the hover card, if the pane that asked is still in front.
@@ -1349,6 +2229,54 @@ index c43dd5f..8086c8a 100644
 -    else a->view.hover=text;
 +    a->view.hover=joined;
 +    if (!joined) SDL_strlcpy(a->view.hint,"Nothing to show here",sizeof a->view.hint);
++}
++
++// Put the servers' suggestions into the list as each server answers, ahead of the words.
++// Only while the list asked for is still open in the same pane.
++static void take_completion(App *a) {
++    if (!a->completion_from) return;
++    Completion *c=&a->view.completion;
++    Panel *p=panel(a);
++    bool here=c->panel==a->completion_from && p->id==c->panel && p->kind==PANEL_EDITOR &&
++              a->view.modal.mode==INSERT;
++    bool waiting=false;
++    for (int s=a->server_slots-1; s>=0; s--) {
++        ServerSlot *slot=&a->servers[s];
++        if (!slot->asked_completion) continue;
++        if (!slot->lsp || lsp_failure(slot->lsp)) { slot->asked_completion=false; continue; }
++        bool answered;
++        int count;
++        LspCompletion *items=lsp_take_completion(slot->lsp,&answered,&count);
++        if (!answered) { waiting=true; continue; }
++        slot->asked_completion=false;
++        const Document *d=&p->editor.doc;
++        size_t cursor=p->editor.caret.cursor, line=line_start(d,cursor);
++        // Servers can send thousands (tailwindcss sends every class), so only those that fit
++        // what is typed are kept.
++        Choice *batch=here && count ? SDL_malloc((size_t)count*sizeof *batch) : NULL;
++        int kept=0;
++        for (int i=0; batch && i<count; i++) {
++            const LspCompletion *item=&items[i];
++            // The server says where the text it replaces starts; else it is the word at the cursor.
++            size_t start=item->line>=0 ? offset_at(d,item->line,item->col) : c->start;
++            if (start>cursor || start<line) start=c->start;
++            Choice choice;
++            if (!completion_choice(&choice,item->label,item->insert,item->filter,item->detail,start)) continue;
++            if (completion_fits(&choice,d,cursor)) batch[kept++]=choice;
++            else completion_free_choice(&choice);
++        }
++        if (batch && !completion_add(c,batch,kept))
++            for (int i=0; i<kept; i++) completion_free_choice(&batch[i]);
++        SDL_free(batch);
++        lsp_free_completions(items,count);
++    }
++    if (!waiting) a->completion_from=0;
++    if (!here) return;
++    c->waiting=waiting;
++    c->selected=c->top=0;
++    // What was typed while the servers worked narrows their suggestions too.
++    if (!completion_narrow(c,&p->editor.doc,p->editor.caret.cursor))
++        SDL_strlcpy(a->view.hint,"No words to complete",sizeof a->view.hint);
  }
  
 -// The server answered: go there, if the same pane is still in front.
@@ -1386,21 +2314,59 @@ index c43dd5f..8086c8a 100644
          if (!discard(a) || !open_target(a,path,OPEN_HERE)) return;
          p=panel(a);
      }
-@@ -3086,7 +3200,11 @@ int main(int argc, char **argv) {
+@@ -3007,6 +3285,7 @@ int main(int argc, char **argv) {
+             language_servers(&a);
+             take_definition(&a);
+             take_hover(&a);
++            take_completion(&a);
+             a.redraw=true;
+             continue;
+         }
+@@ -3067,7 +3346,9 @@ int main(int argc, char **argv) {
+             pointer(&a.view,event.motion.x,event.motion.y,false);
+             break;
+         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+-            // Show changes made in other programs.
++            // Show changes made in other programs, which may also have made a project file,
++            // such as tailwind.config.js, that decides which language servers a file needs.
++            forget_roots(&a);
+             if (a.view.file_action) continue;
+             refresh_explorers(&a);
+             break;
+@@ -3086,7 +3367,9 @@ int main(int argc, char **argv) {
      note_bookmarks(&a,NULL);
      bookmarks_free(&a.marks);
      shell_destroy(&a.view.shell);
 -    for (int i=0;i<MAX_SERVERS;i++) lsp_stop(a.servers[i]);
-+    for (int s=0;s<a.server_slots;s++) {
-+        lsp_stop(a.servers[s].lsp);
-+        SDL_free(a.servers[s].hover);
-+    }
++    for (int s=0;s<a.server_slots;s++) clear_slot(&a.servers[s]);
 +    SDL_free(a.servers);
++    forget_roots(&a);
      SDL_free(a.view.hover);
      completion_close(&a.view.completion);
      history_clear(&a.lua_history);
+diff --git a/frontend/pty_backend.c b/frontend/pty_backend.c
+index fce199d..d88a838 100644
+--- a/frontend/pty_backend.c
++++ b/frontend/pty_backend.c
+@@ -8,6 +8,7 @@
+ #endif
+ #include <windows.h>
+ #include "pty_backend.h"
++#include "../engine/types.h"
+ 
+ struct Pty {
+     HPCON console;
+@@ -142,7 +143,7 @@ cleanup:
+     if (out) CloseHandle(out);
+     if (!ok) {
+         pty_close(p);
+-        SDL_SetError("ConPTY start failed (0x%lx). Check GE_SHELL.",(unsigned long)code);
++        SDL_SetError("ConPTY start failed (0x%" PRIx32 "). Check GE_SHELL.",(u32)code);
+         return NULL;
+     }
+     CloseHandle(proc.hThread);
 diff --git a/frontend/search.c b/frontend/search.c
-index 5b36a83..076bb63 100644
+index 5b36a83..ab84dcd 100644
 --- a/frontend/search.c
 +++ b/frontend/search.c
 @@ -10,24 +10,13 @@
@@ -1521,6 +2487,63 @@ index 5b36a83..076bb63 100644
          SDL_free(l);
          SDL_qsort(s->files,(size_t)s->file_count,sizeof *s->files,compare_paths);
      }
+@@ -265,8 +305,8 @@ static int term_score(const char *path, const char *term, size_t n, bool fold, b
+ }
+ 
+ // Words in the query, split by spaces, must all match, in any order. LONG_MIN means no match.
+-static long file_score(const char *query, const char *path, bool fold, bool *marked) {
+-    long total=0;
++static i64 file_score(const char *query, const char *path, bool fold, bool *marked) {
++    i64 total=0;
+     for (const char *p=query; *p; ) {
+         while (*p==' ') p++;
+         size_t n=strcspn(p," ");
+@@ -276,7 +316,7 @@ static long file_score(const char *query, const char *path, bool fold, bool *mar
+         total+=score;
+         p+=n;
+     }
+-    return total*256-(long)SDL_min(strlen(path),255);
++    return total*256-(i64)SDL_min(strlen(path),255);
+ }
+ 
+ void search_marks(const Search *s, const char *path, bool *marked) {
+@@ -284,7 +324,7 @@ void search_marks(const Search *s, const char *path, bool *marked) {
+     if (s->mode==FIND_FILE) file_score(s->query,path,ignore_case(s->query),marked);
+ }
+ 
+-typedef struct { long score; int index; } Ranked;
++typedef struct { i64 score; int index; } Ranked;
+ 
+ static int SDLCALL compare_ranked(const void *a, const void *b) {
+     const Ranked *x=a, *y=b;
+@@ -298,7 +338,7 @@ static int SDLCALL rank_files(void *user) {
+     bool fold=ignore_case(s->query);
+     int found=0;
+     for (int i=0; i<s->file_count && !SDL_GetAtomicInt(&s->cancel); i++) {
+-        long score=file_score(s->query,s->files[i],fold,NULL);
++        i64 score=file_score(s->query,s->files[i],fold,NULL);
+         if (score!=LONG_MIN) ranked[found++]=(Ranked){score,i};
+     }
+     SDL_qsort(ranked,(size_t)found,sizeof *ranked,compare_ranked);
+diff --git a/frontend/shell.c b/frontend/shell.c
+index f087ec6..2d2894b 100644
+--- a/frontend/shell.c
++++ b/frontend/shell.c
+@@ -1,4 +1,5 @@
+ #include "shell.h"
++#include "../engine/types.h"
+ #include <string.h>
+ 
+ static void append(Shell *s, const char *bytes, size_t n) {
+@@ -56,7 +57,7 @@ void shell_start(Shell *s) {
+     }
+ finish:
+     if (!s->process)
+-        SDL_snprintf(s->output,sizeof s->output,"Cannot start cmd.exe (%lu)",GetLastError());
++        SDL_snprintf(s->output,sizeof s->output,"Cannot start cmd.exe (%" PRIu32 ")",(u32)GetLastError());
+     s->used=strlen(s->output);
+     if (input!=INVALID_HANDLE_VALUE) CloseHandle(input);
+     if (write_end) CloseHandle(write_end);
 diff --git a/frontend/textcache.c b/frontend/textcache.c
 index 4a4455b..e86478d 100644
 --- a/frontend/textcache.c
@@ -1646,7 +2669,7 @@ index d1014e4..234a511 100644
  // Call once a frame is presented: strings that stopped being drawn are let go.
  void text_cache_frame(TextCache *c);
 diff --git a/frontend/view.c b/frontend/view.c
-index b448815..b3485d9 100644
+index b448815..8ff7b86 100644
 --- a/frontend/view.c
 +++ b/frontend/view.c
 @@ -215,14 +215,13 @@ static TTF_Font *ui_font(View *v) {
@@ -1831,25 +2854,69 @@ index b448815..b3485d9 100644
          rows++;
          line+=n+(line[n]=='\n');
      }
-@@ -868,7 +882,7 @@ static void draw_completion(View *v, int w, int h) {
+@@ -853,34 +867,53 @@ static void draw_hover(View *v, int w, int h) {
+ 
+ // The words Ctrl+x offers, in a card just below the word being typed, or above it when there is
+ // no room below. The part already typed shows in the accent color.
++static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color);
++
++// The list under the cursor. Each line shows the suggestion, what is typed so far in the accent
++// color, and on the right, for a language server's suggestion, its type or signature.
+ static void draw_completion(View *v, int w, int h) {
+-    enum { MOST_ROWS=8, MOST_COLUMNS=48 };
++    enum { MOST_ROWS=10, MOST_COLUMNS=72 };
+     Completion *c=&v->completion;
+     const Page *page=&v->workspace->pages[v->workspace->active];
+     const Panel *panel=&page->panels[page->layout.focus];
+-    if (panel->kind!=PANEL_EDITOR || panel->id!=c->panel || v->modal.mode!=INSERT || v->caret_line<0) return;
++    if (!c->count || panel->kind!=PANEL_EDITOR || panel->id!=c->panel || v->modal.mode!=INSERT || v->caret_line<0) return;
+     const Document *d=&panel->editor.doc;
+-    size_t cursor=panel->editor.caret.cursor, typed=cursor-c->start;
++    size_t cursor=panel->editor.caret.cursor;
+     int typed_columns=0;
+     for (size_t i=c->start;i<cursor;i++) if ((d->bytes[i]&0xc0)!=0x80) typed_columns++;
+     int rows=SDL_min(c->count,MOST_ROWS);
+     // Scroll only as far as needed to keep the selection on show.
      if (c->selected<c->top) c->top=c->selected;
      if (c->selected>=c->top+rows) c->top=c->selected-rows+1;
-     int widest=0;
+-    int widest=0;
 -    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v->font,c->words[i]));
-+    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v,v->font,c->words[i]));
-     int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD,w-2*MARGIN);
+-    int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD,w-2*MARGIN);
++    int widest=0, widest_detail=0;
++    for (int i=c->top;i<c->top+rows;i++) {
++        widest=SDL_max(widest,text_width(v,v->font,c->items[i].label));
++        if (c->items[i].detail) widest_detail=SDL_max(widest_detail,text_width(v,ui_font(v),c->items[i].detail));
++    }
++    int detail_room=widest_detail ? SDL_min(widest_detail,24*v->cell)+2*PAD : 0;
++    int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+detail_room+2*PAD,w-2*MARGIN);
      Rect box={SDL_clamp(v->caret_x-typed_columns*v->cell-PAD,MARGIN,SDL_max(MARGIN,w-MARGIN-width)),
                v->caret_y+v->height+2,width,rows*v->height+PAD};
-@@ -880,7 +894,7 @@ static void draw_completion(View *v, int w, int h) {
+     if (box.y+box.h>h-v->bar-MARGIN) box.y=v->caret_y-box.h-4;
+     card(v,box,veil(v,9),border_color(v));
+     clip_to(v,inset(box,4));
+     for (int i=c->top;i<c->top+rows;i++) {
++        const Choice *item=&c->items[i];
+         int y=box.y+PAD/2+(i-c->top)*v->height, x=box.x+PAD;
          if (i==c->selected) rounded(v,(Rect){box.x+4,y-2,box.w-8,v->height},6,veil(v,20));
-         const char *word=c->words[i];
+-        const char *word=c->words[i];
++        const char *word=item->label;
++        size_t len=strlen(word), start=SDL_min(item->start,cursor), typed=cursor-start;
++        // What is typed shows in the accent color where the label begins with it.
++        if (typed>len || SDL_strncasecmp(word,d->bytes+start,typed)) typed=0;
++        // A long label is cut where the details begin.
++        clip_to(v,(Rect){box.x+4,box.y+4,box.w-8-detail_room,box.h-8});
          label(v,x,y,word,typed,tint(v,THEME_ROSE));
 -        label(v,x+span_width(v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
-+        label(v,x+span_width(v,v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
++        label(v,x+span_width(v,v->font,word,typed),y,word+typed,len-typed,tint(v,item->server ? THEME_FOAM : THEME_TEXT));
++        clip_to(v,inset(box,4));
++        if (item->detail) {
++            Rect row={box.x+box.w-detail_room,y-2,detail_room-PAD,v->height};
++            ellipsized(v,row.x+PAD,row,row.w-PAD,item->detail,tint(v,THEME_SUBTLE));
++        }
      }
      SDL_SetRenderClipRect(v->renderer,NULL);
  }
-@@ -1008,35 +1022,16 @@ int explorer_rows(View *v, Rect box) {
+@@ -1008,35 +1041,16 @@ int explorer_rows(View *v, Rect box) {
  static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color) {
      TTF_Font *font=ui_font(v);
      if (limit<=0) return;
@@ -1888,7 +2955,7 @@ index b448815..b3485d9 100644
  }
  
  static ThemeRole file_role(const char *name) {
-@@ -1076,7 +1071,7 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
+@@ -1076,7 +1090,7 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
      if (!dir->count)
          ui_label(v,x,row,!dir->total ? "Empty folder" : *query ? "No matches" : "Only hidden files here",subtle);
  
@@ -1897,7 +2964,7 @@ index b448815..b3485d9 100644
      bool sizes=content.w>=22+size_width+14*v->cell;
      bool dates=content.w>=22+size_width+date_width+20*v->cell;
      int size_right=right-(dates ? date_width+2*PAD : 0);
-@@ -1104,15 +1099,8 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
+@@ -1104,15 +1118,8 @@ static void draw_explorer(View *v, Explorer *dir, Rect box, bool active) {
              fill(v,(Rect){x+2,iy+11,9,1},ink);
          }
          ellipsized(v,x+22,row,name_right-x-22,item.name,mix(text,back,fade));
@@ -1915,7 +2982,7 @@ index b448815..b3485d9 100644
      }
      if (dir->count>rows) {
          int track=rows*height, thumb=SDL_max(16,track*rows/dir->count);
-@@ -1152,7 +1140,7 @@ static void draw_title(View *v, Panel *panel, Rect row, bool active) {
+@@ -1152,7 +1159,7 @@ static void draw_title(View *v, Panel *panel, Rect row, bool active) {
      const char *name=panel_name(panel);
      bool dirty=panel->kind==PANEL_EDITOR && panel->editor.doc.dirty;
      int room=row.w-2*PANE_PAD-(dirty ? 14 : 0);
@@ -1924,7 +2991,7 @@ index b448815..b3485d9 100644
      int x=row.x+(row.w-width+(dirty ? 14 : 0))/2;
      unsigned color=mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),active ? 64 : 32);
      if (dirty) rounded(v,(Rect){x-14,row.y+(row.h-6)/2+1,6,6},3,veil(v,62));
-@@ -1173,7 +1161,7 @@ static void draw_tabs(View *v, int w) {
+@@ -1173,7 +1180,7 @@ static void draw_tabs(View *v, int w) {
          for (int j=0;j<page->layout.count;j++)
              if (page->panels[j].kind==PANEL_EDITOR && page->panels[j].editor.doc.dirty) dirty[i]=true;
          names[i]=panel_name(&page->panels[page->layout.focus]);
@@ -1933,7 +3000,7 @@ index b448815..b3485d9 100644
          total+=preferred[i];
      }
      int x=left;
-@@ -1192,9 +1180,9 @@ static void draw_tabs(View *v, int w) {
+@@ -1192,9 +1199,9 @@ static void draw_tabs(View *v, int w) {
          char number[4];
          SDL_snprintf(number,sizeof number,"%d",i+1);
          // Crowded tabs fall back to their number.
@@ -1945,7 +3012,7 @@ index b448815..b3485d9 100644
          int start=tab.x+(tab.w-shown+dot)/2;
          if (dot) rounded(v,(Rect){start-14,(tab.h-6)/2+1,6,6},3,veil(v,62));
          ellipsized(v,start,tab,room,name,color);
-@@ -1229,7 +1217,7 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
+@@ -1229,7 +1236,7 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
      unsigned accent=tint(v,role);
      TTF_Font *font=ui_font(v);
      int height=SDL_min(v->bar-8,TTF_GetFontHeight(font)+8);
@@ -1954,7 +3021,7 @@ index b448815..b3485d9 100644
      ui_label(v,chip.x+4,chip,mode,mix(tint(v,THEME_BASE),accent,56));
      char count[16]="", pending[80];
      char recording[24]="";
-@@ -1273,28 +1261,28 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
+@@ -1273,28 +1280,28 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
                            orders[dir->sort],dir->hide_dots ? ", dot files hidden" : "");
      }
      right_label(v,right,chip,info,subtle);
@@ -1988,7 +3055,7 @@ index b448815..b3485d9 100644
      }
      const Explorer *x=&panel->explorer;
      int chosen=panel->kind==PANEL_EXPLORER ? chosen_count(x) : 0;
-@@ -1308,10 +1296,10 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
+@@ -1308,10 +1315,10 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
              if (!item.directory) bytes+=item.size;
          }
          char size[32];
@@ -2001,7 +3068,7 @@ index b448815..b3485d9 100644
      }
      if (*v->hint) ellipsized(v,left,chip,right-left,v->hint,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),60));
      else if (here) {
-@@ -1322,13 +1310,13 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
+@@ -1322,13 +1329,13 @@ static void draw_status(View *v, Panel *panel, int w, int h) {
      else if (v->clip.count && panel->kind==PANEL_EXPLORER) {
          SDL_snprintf(info,sizeof info,"%d %s, ready to paste",v->clip.count,v->clip.cut ? "cut" : "copied");
          ellipsized(v,left,chip,right-left,info,subtle);
@@ -2018,7 +3085,7 @@ index b448815..b3485d9 100644
      clip_to(v,(Rect){left,chip.y,right-left,chip.h});
      ui_label(v,right-path_width,chip,path,mix(tint(v,THEME_BASE),tint(v,THEME_TEXT),30));
      SDL_SetRenderClipRect(v->renderer,NULL);
-@@ -1373,7 +1361,7 @@ static void draw_dialog(View *v,int w,int h) {
+@@ -1373,7 +1380,7 @@ static void draw_dialog(View *v,int w,int h) {
      int right=box.x+width-pad, y=box.y+height-pad-button;
      for (int i=d->count-1;i>=0;i--) {
          const char *name=d->buttons[i];
@@ -2027,7 +3094,7 @@ index b448815..b3485d9 100644
          Rect r={right-button_width,y,button_width,button};
          bool on=i==d->selected;
          unsigned color=tint(v,on ? THEME_TEXT : THEME_SUBTLE);
-@@ -1388,7 +1376,7 @@ static void draw_dialog(View *v,int w,int h) {
+@@ -1388,7 +1395,7 @@ static void draw_dialog(View *v,int w,int h) {
          ui_label(v,r.x+12,r,name,color);
          // Underline the shortcut letter.
          char first[2]={name[0],0};
@@ -2036,7 +3103,7 @@ index b448815..b3485d9 100644
      }
  }
  
-@@ -1452,14 +1440,14 @@ void draw(View *v) {
+@@ -1452,14 +1459,14 @@ void draw(View *v) {
          const char *caption=captions[v->file_action];
          Rect row={PAD,h-v->bar,w-2*PAD,v->bar};
          ui_label(v,row.x,row,caption,tint(v,THEME_ROSE));
@@ -2056,7 +3123,7 @@ index b448815..b3485d9 100644
          x=SDL_max(x,left-caret);
          fill(v,(Rect){x+SDL_min(caret,anchor),y,SDL_abs(caret-anchor),line},tint(v,THEME_SELECTION));
 diff --git a/frontend/view.h b/frontend/view.h
-index 118d94f..10178f6 100644
+index 118d94f..97cf121 100644
 --- a/frontend/view.h
 +++ b/frontend/view.h
 @@ -23,7 +23,8 @@ typedef struct {
@@ -2065,7 +3132,7 @@ index 118d94f..10178f6 100644
      char *path;
 -    const FileDiagnostics *diagnostics; /* from a language server, refreshed every frame */
 +    FileDiagnostics *diagnostics; /* the pane's own copy of what every server found in its file, or NULL */
-+    unsigned long diagnostics_key; /* which versions of the servers' lists that copy was made from */
++    u64 diagnostics_key; /* which versions of the servers' lists that copy was made from */
      Highlight *highlight; /* where highlighting and line numbers stood at points down the file */
      Editor editor;
      union { Explorer explorer; Terminal *terminal; ImageView image; };
@@ -2078,7 +3145,7 @@ index 118d94f..10178f6 100644
  // Let go of what a pane kept for highlighting, as it closes.
  void forget_highlight(Panel *p);
 diff --git a/init.lua b/init.lua
-index f7e3dfe..48ad8bc 100644
+index f7e3dfe..dc6e6bb 100644
 --- a/init.lua
 +++ b/init.lua
 @@ -31,7 +31,9 @@ ge.set("borderless", true)
@@ -2092,8 +3159,25 @@ index f7e3dfe..48ad8bc 100644
  ge.set("scroll_margin", 8)
  ge.set("center_half_page", true)
  ge.set("auto_indent", true)
-@@ -73,6 +75,23 @@ require("syntax.odin")
- -- tells it how ge's files are built.
+@@ -68,11 +70,43 @@ require("syntax.html")
+ require("syntax.css")
+ require("syntax.odin")
+ 
+--- Language servers report errors and find definitions. ge starts one when a file it handles
+--- is open. clangd must be installed and on PATH; make writes compile_commands.json, which
+--- tells it how ge's files are built.
++-- Language servers report errors, find definitions (gd), describe names (K) and suggest
++-- completions (Ctrl+x in Insert, ahead of the words in open files). ge starts a server when a
++-- file it is for is open, and stops it a minute after the last such file closes. Several servers
++-- can work on the same file; their errors show together.
++--   command:      the program and its arguments. It must be on PATH or given in full.
++--   languages:    syntax names (from lua/syntax) or file extensions it handles.
++--   root_markers: optional. Files that mark a project using this server, such as
++--                 tailwind.config.js. The server then works only on files with one of them in
++--                 the file's own folder or a folder above it, and runs in that folder.
++--                 Without root_markers it works on every file in its languages.
++-- clangd must be installed and on PATH; make writes compile_commands.json, which tells it how
++-- ge's files are built.
  ge.lsp { name = "clangd", command = { "clangd" }, languages = { "c" } }
  ge.lsp { name = "ols", command = { "ols-x86_64-pc-windows-msvc.exe" }, languages = { "odin" } }
 +ge.lsp {
@@ -2106,12 +3190,18 @@ index f7e3dfe..48ad8bc 100644
 +    name = "ts_ls",
 +    command = { "typescript-language-server.exe", "--stdio" },
 +    languages = { "javascript", "typescript" },
++    root_markers = { "tsconfig.json", "jsconfig.json", "package.json", ".git" },
 +}
 +
 +ge.lsp {
 +    name = "tailwindcss",
 +    command = { "tailwindcss-language-server.exe", "--stdio" },
 +    languages = { "html", "css", "javascript", "typescript" },
++    -- Tailwind 4 projects may have none of these files: add "package.json" for those.
++    root_markers = {
++        "tailwind.config.js", "tailwind.config.cjs", "tailwind.config.mjs", "tailwind.config.ts",
++        "postcss.config.js", "postcss.config.cjs", "postcss.config.mjs",
++    },
 +}
  
  -- Background image. Give a folder instead of a file for a slideshow. Remove the -- to use it.

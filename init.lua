@@ -11,11 +11,13 @@ end
 -- Explorer and terminal keys work in Visual as in Normal, so moving extends the selection,
 -- as it does in files.
 local both = { "normal", "visual" }
--- All text boxes edit alike: search (find, files, grep), command (Alt+;), filename (new file,
--- rename, open, save as, move) and filter (the explorer filter).
+-- All text boxes edit alike: search (find, files, grep), command (the : command line, Alt+;
+-- and the Lua prompt), filename (new file, rename, open, save as, move) and filter (the
+-- explorer filter).
 local boxes = { "search", "command", "filename", "filter" }
--- Boxes with a list choose from it with the same keys. In the command prompt, Up and Down
--- bring back earlier commands.
+-- Boxes with a list choose from it with the same keys. In the command boxes, Up and Down
+-- bring back earlier commands. The : command line and the Lua prompt keep theirs in a file, so
+-- they are there next time ge starts and are shared between windows.
 local lists = { "search", "filter" }
 
 -- Appearance
@@ -70,11 +72,21 @@ require("syntax.html")
 require("syntax.css")
 require("syntax.odin")
 
--- Language servers report errors and find definitions. ge starts one when a file it handles
--- is open. clangd must be installed and on PATH; make writes compile_commands.json, which
--- tells it how ge's files are built.
+-- Language servers report errors, find definitions (gd), describe names (K) and suggest
+-- completions (Ctrl+x in Insert, ahead of the words in open files). ge starts a server when a
+-- file it is for is open, and stops it a minute after the last such file closes. Several servers
+-- can work on the same file; their errors show together.
+--   command:      the program and its arguments. It must be on PATH or given in full.
+--   languages:    syntax names (from lua/syntax) or file extensions it handles.
+--   root_markers: optional. Files that mark a project using this server, such as
+--                 tailwind.config.js. The server then works only on files with one of them in
+--                 the file's own folder or a folder above it, and runs in that folder.
+--                 Without root_markers it works on every file in its languages.
+-- clangd must be installed and on PATH; make writes compile_commands.json, which tells it how
+-- ge's files are built.
 ge.lsp { name = "clangd", command = { "clangd" }, languages = { "c" } }
 ge.lsp { name = "ols", command = { "ols-x86_64-pc-windows-msvc.exe" }, languages = { "odin" } }
+ge.lsp { name = "galac lsp", command = { "galac.exe", "lsp" }, languages = { "gala" } }
 ge.lsp {
     name = "html",
     command = { "vscode-html-language-server.exe", "--stdio" },
@@ -85,12 +97,18 @@ ge.lsp {
     name = "ts_ls",
     command = { "typescript-language-server.exe", "--stdio" },
     languages = { "javascript", "typescript" },
+    root_markers = { "tsconfig.json", "jsconfig.json", "package.json", ".git" },
 }
 
 ge.lsp {
     name = "tailwindcss",
     command = { "tailwindcss-language-server.exe", "--stdio" },
     languages = { "html", "css", "javascript", "typescript" },
+    -- Tailwind 4 projects may have none of these files: add "package.json" for those.
+    root_markers = {
+        "tailwind.config.js", "tailwind.config.cjs", "tailwind.config.mjs", "tailwind.config.ts",
+        "postcss.config.js", "postcss.config.cjs", "postcss.config.mjs",
+    },
 }
 
 -- Background image. Give a folder instead of a file for a slideshow. Remove the -- to use it.
@@ -184,10 +202,42 @@ map("image", "all", "Alt+Backspace", "reveal_in_explorer")
 map("global", "all", "Alt+p", "find_file")
 map("global", "all", "Alt+g", "grep")
 
--- Command prompt. Alt+; works everywhere, even while typing or in a terminal.
--- Its output stays up until you press Escape or Ctrl+c, or move to another pane or tab.
--- While it shows, Ctrl+Shift+c copies all of it and leaves it up.
-map("global", "all", "Alt+;", "command")
+-- Shell prompt. Alt+; runs one shell command, as :term does, and works everywhere, even
+-- while typing or in a terminal. Its output stays up until you press Escape or Ctrl+c, or move
+-- to another pane or tab. While it shows, Ctrl+Shift+c copies all of it and leaves it up.
+map("global", "all", "Alt+;", "shell")
+
+-- The : command line, as in Vim. Up and Down bring back earlier lines.
+--   :120            go to line 120
+--   :w [name]       save (to name: save as)     :q   close the pane (:q! drops changes)
+--   :wq [name]      save and close              :x   the same, saving only if changed
+--   :qa             quit ge (:qa! drops every unsaved change)
+--   :e name         open a file here            :new [name]  a new tab, or name in one
+--   :term command   run a shell command and show its output (:!command does the same)
+--   :term           open a terminal below
+--   :action_name    any action from this file, such as :split_right or :reload
+-- Add your own with ge.command(name, function(args, bang) ... end). args is the text after the
+-- name, bang is true for :name!. Yours come first, so one named like a built-in replaces it.
+map("file", "normal", ":", "command_line")
+map("explorer", both, ":", "command_line")
+map("image", "normal", ":", "command_line")
+map("terminal", "normal", ":", "command_line")
+
+-- :comp builds the project: it opens a terminal below and runs compile_command in it.
+-- :comp some other command runs that instead, and makes it the one :comp runs from then on
+-- (until ge closes; set compile_command here to change it for good).
+local compile_command = "make"
+ge.command("comp", function(args)
+    if args ~= "" then ge.state.compile_command = args end
+    ge.terminal(ge.state.compile_command or compile_command)
+end)
+
+-- ge.state is a table for your own values. Unlike other variables here, it keeps them when
+-- init.lua reloads (F5), until ge closes. Strings, numbers, true/false and tables of them are
+-- kept; functions are not.
+--   ge.state.name = value          set one
+--   local state = ge.state()       the table itself
+--   ge.state({ a = 1, b = "x" })   set several at once
 
 -- Ctrl+Shift. File actions and OS clipboard.
 map("global", "all", "Ctrl+Shift+o", "open")
@@ -306,7 +356,6 @@ map("file", "visual", "P", "put_before")
 map("file", "normal", "u", "undo")
 map("file", "normal", "Ctrl+r", "redo")
 map("file", "normal", "Ctrl+Shift+r", "other_branch")
-map("file", "normal", ":", "command")
 map("file", "normal", "/", "find")
 
 map("file", "normal", "n", "find_next")
@@ -410,7 +459,6 @@ map("explorer", both, "p", "put")
 map("explorer", both, "m", "move_to")
 map("explorer", both, "Y", "copy_path")
 -- Ctrl+Shift+c, x and v are global: they share files with other programs here.
-map("explorer", both, ":", "command")
 
 -- Explorer: view.
 map("explorer", both, "S", "sort")
@@ -444,7 +492,6 @@ map("image", "normal", "c", "copy")
 map("image", "normal", "y", "copy")
 map("image", "normal", "x", "cut")
 map("image", "normal", "Y", "copy_path")
-map("image", "normal", ":", "command")
 
 -- Terminal. In Insert, keys with no binding go straight to the shell, with Ctrl, Alt and Shift,
 -- and holding Ctrl repeats them. Return sends Enter, or restarts a shell that has exited.

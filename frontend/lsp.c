@@ -13,7 +13,7 @@ typedef struct Message { cJSON *json; struct Message *next; } Message;
 // A file the server has open, and the edit count it last saw.
 typedef struct {
     char *path;
-    unsigned long changes;
+    u64 changes;
     int version;
     Uint64 pending_since; /* when an unsent change was first noticed */
     bool seen;
@@ -35,8 +35,14 @@ struct Lsp {
     Message *first, *last;
     SDL_AtomicInt stopped;
     char failure[256];
-    char root[1024]; /* the folder ge runs in: absolute, forward slashes, ending in / */
-    int next_id, init_id, definition_id, hover_id;
+    char cwd[1024];  /* the folder ge runs in, which relative paths start from */
+    char root[1024]; /* the project the server works on; both absolute, forward slashes, ending in / */
+    char message[512]; /* an error the server asked to show, until it is taken */
+    int next_id, init_id, definition_id, hover_id, completion_id;
+    bool completion_answered;
+    LspCompletion *completions; /* the last answer, until it is taken */
+    char completion_path[1024]; /* the file it was asked about */
+    int completion_count;
     bool ready;
     // The server counts columns in UTF-16 units (most characters 1, emoji and some rare ones 2)
     // rather than in bytes as ge does. Servers that cannot choose always count this way.
@@ -69,7 +75,7 @@ static bool is_absolute(const char *path) {
 // Absolute, with forward slashes, so the same file always has the same name.
 static void absolute(const Lsp *l, const char *path, char *out, size_t size) {
     if (path[0]=='.' && (path[1]=='/' || path[1]=='\\')) path+=2;
-    SDL_snprintf(out,size,"%s%s",is_absolute(path) ? "" : l->root,path);
+    SDL_snprintf(out,size,"%s%s",is_absolute(path) ? "" : l->cwd,path);
     for (char *p=out; *p; p++) if (*p=='\\') *p='/';
 }
 
@@ -212,7 +218,7 @@ static bool spawn(Lsp *l, const LspServer *server) {
     if (!CreatePipe(&in_read,&in_write,&security,0) || !CreatePipe(&out_read,&out_write,&security,0)) {
         if (in_read) { CloseHandle(in_read); CloseHandle(in_write); }
         SDL_free(line);
-        return SDL_SetError("Windows error %lu",GetLastError());
+        return SDL_SetError("Windows error %" PRIu32,(u32)GetLastError());
     }
     SetHandleInformation(in_write,HANDLE_FLAG_INHERIT,0);
     SetHandleInformation(out_read,HANDLE_FLAG_INHERIT,0);
@@ -225,7 +231,10 @@ static bool spawn(Lsp *l, const LspServer *server) {
     start.hStdInput=in_read;
     start.hStdOutput=out_write;
     start.hStdError=nothing;
-    bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,NULL,&start,&proc);
+    // The server runs in its project's folder, where it looks for its settings and packages.
+    wchar_t *folder=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",l->root,strlen(l->root)+1);
+    bool ok=CreateProcessW(NULL,line,NULL,NULL,TRUE,CREATE_NO_WINDOW,NULL,folder,&start,&proc);
+    SDL_free(folder);
     SDL_free(line);
     CloseHandle(in_read);
     CloseHandle(out_write);
@@ -233,7 +242,7 @@ static bool spawn(Lsp *l, const LspServer *server) {
     if (!ok) {
         CloseHandle(in_write);
         CloseHandle(out_read);
-        SDL_SetError("Windows error %lu",GetLastError());
+        SDL_SetError("Windows error %" PRIu32,(u32)GetLastError());
         return false;
     }
     CloseHandle(proc.hThread);
@@ -274,6 +283,7 @@ static bool spawn(Lsp *l, const LspServer *server) {
     // server->args already ends in NULL, as the list SDL wants does.
     SDL_PropertiesID props=SDL_CreateProperties();
     SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)server->args);
+    SDL_SetStringProperty(props,SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,l->root);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,SDL_PROCESS_STDIO_APP);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,SDL_PROCESS_STDIO_APP);
     SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDERR_NUMBER,SDL_PROCESS_STDIO_NULL);
@@ -313,7 +323,7 @@ static int SDLCALL read_messages(void *user) {
         char *header_end=used ? SDL_strstr(buf,"\r\n\r\n") : NULL;
         if (header_end) {
             const char *field=SDL_strcasestr(buf,"Content-Length:");
-            long length=field && field<header_end ? SDL_strtol(field+15,NULL,10) : -1;
+            i64 length=field && field<header_end ? (i64)SDL_strtoll(field+15,NULL,10) : -1;
             size_t body=(size_t)(header_end-buf)+4;
             if (length<0) break;
             if (used>=body+(size_t)length) {
@@ -387,14 +397,22 @@ static cJSON *document(const char *path) {
 
 // Starting and stopping -------------------------------------------------------------------------
 
-Lsp *lsp_start(const LspServer *server) {
+// A folder as the server is told it: forward slashes, ending in one.
+static void folder_name(char *out, size_t size, const char *dir) {
+    SDL_strlcpy(out,dir ? dir : "",size);
+    for (char *p=out; *p; p++) if (*p=='\\') *p='/';
+    size_t n=strlen(out);
+    if (n && out[n-1]!='/' && n+1<size) { out[n]='/'; out[n+1]=0; }
+}
+
+Lsp *lsp_start(const LspServer *server, const char *root) {
     Lsp *l=SDL_calloc(1,sizeof *l);
     if (!l) return NULL;
     SDL_strlcpy(l->name,server->name,sizeof l->name);
     char *dir=SDL_GetCurrentDirectory();
-    SDL_strlcpy(l->root,dir ? dir : "",sizeof l->root);
+    folder_name(l->cwd,sizeof l->cwd,dir);
     SDL_free(dir);
-    for (char *p=l->root; *p; p++) if (*p=='\\') *p='/';
+    folder_name(l->root,sizeof l->root,root ? root : l->cwd);
     if (!lsp_event) lsp_event=SDL_RegisterEvents(1);
     if (!(l->lock=SDL_CreateMutex()) || !spawn(l,server)) {
         SDL_snprintf(l->failure,sizeof l->failure,"%s did not start: %s",server->name,SDL_GetError());
@@ -406,12 +424,18 @@ Lsp *lsp_start(const LspServer *server) {
     }
     cJSON *params=cJSON_CreateObject();
     cJSON_AddNullToObject(params,"processId");
-    char root[1024];
-    SDL_strlcpy(root,l->root,sizeof root);
-    size_t n=strlen(root);
-    if (n>1 && root[n-1]=='/') root[n-1]=0;
-    char *uri=uri_for(root);
+    char top[1024];
+    SDL_strlcpy(top,l->root,sizeof top);
+    size_t n=strlen(top);
+    if (n>1 && top[n-1]=='/') top[n-1]=0;
+    char *uri=uri_for(top);
     cJSON_AddStringToObject(params,"rootUri",uri ? uri : "");
+    // The same folder as the one workspace folder; some servers, such as tailwindcss, need these.
+    cJSON *folder=cJSON_CreateObject();
+    cJSON_AddStringToObject(folder,"uri",uri ? uri : "");
+    const char *base=strrchr(top,'/');
+    cJSON_AddStringToObject(folder,"name",base && base[1] ? base+1 : top);
+    cJSON_AddItemToArray(cJSON_AddArrayToObject(params,"workspaceFolders"),folder);
     SDL_free(uri);
     cJSON *info=cJSON_AddObjectToObject(params,"clientInfo");
     cJSON_AddStringToObject(info,"name","ge");
@@ -420,8 +444,18 @@ Lsp *lsp_start(const LspServer *server) {
     const char *encodings[]={"utf-8","utf-16"};
     cJSON_AddItemToObject(cJSON_AddObjectToObject(caps,"general"),"positionEncodings",cJSON_CreateStringArray(encodings,2));
     cJSON_AddItemToObject(caps,"offsetEncoding",cJSON_CreateStringArray(encodings,2));
+    cJSON *workspace=cJSON_AddObjectToObject(caps,"workspace");
+    cJSON_AddBoolToObject(workspace,"configuration",true);
+    cJSON_AddBoolToObject(workspace,"workspaceFolders",true);
+    cJSON_AddObjectToObject(cJSON_AddObjectToObject(caps,"window"),"showMessage");
     cJSON *text=cJSON_AddObjectToObject(caps,"textDocument");
     cJSON_AddObjectToObject(text,"publishDiagnostics");
+    // Completions as plain text: ge has no snippet placeholders to jump between.
+    cJSON *completion=cJSON_AddObjectToObject(text,"completion");
+    cJSON *item=cJSON_AddObjectToObject(completion,"completionItem");
+    cJSON_AddBoolToObject(item,"snippetSupport",false);
+    cJSON_AddBoolToObject(item,"labelDetailsSupport",true);
+    cJSON_AddBoolToObject(completion,"contextSupport",true);
     cJSON_AddBoolToObject(cJSON_AddObjectToObject(text,"definition"),"linkSupport",true);
     const char *formats[]={"plaintext"};
     cJSON_AddItemToObject(cJSON_AddObjectToObject(text,"hover"),"contentFormat",cJSON_CreateStringArray(formats,1));
@@ -433,7 +467,7 @@ Lsp *lsp_start(const LspServer *server) {
 }
 
 // Every change to any list of diagnostics gets a new number.
-static unsigned long last_stamp;
+static u64 last_stamp;
 
 void lsp_free_diagnostics(FileDiagnostics *f) {
     for (int i=0; i<f->count; i++) SDL_free(f->items[i].message);
@@ -471,6 +505,7 @@ void lsp_stop(Lsp *l) {
     SDL_free(l->diagnostics);
     SDL_free(l->found_path);
     SDL_free(l->hover);
+    lsp_free_completions(l->completions,l->completion_count);
     if (l->lock) SDL_DestroyMutex(l->lock);
     SDL_free(l);
 }
@@ -569,12 +604,12 @@ static void take_definition(Lsp *l, const cJSON *result) {
     char path[1024];
     path_from_uri(uri->valuestring,path,sizeof path);
     // Inside ge's folder, use the short name, as the explorer and search do.
-    size_t root=strlen(l->root);
+    size_t cwd=strlen(l->cwd);
     const char *shown=path;
 #ifdef _WIN32
-    if (!SDL_strncasecmp(path,l->root,root)) shown=path+root;
+    if (!SDL_strncasecmp(path,l->cwd,cwd)) shown=path+cwd;
 #else
-    if (!strncmp(path,l->root,root)) shown=path+root;
+    if (!strncmp(path,l->cwd,cwd)) shown=path+cwd;
 #endif
     SDL_free(l->found_path);
     if (!(l->found_path=SDL_strdup(shown))) return;
@@ -654,6 +689,135 @@ static void take_hover(Lsp *l, const cJSON *result) {
     } else add_hover(&l->hover,contents);
 }
 
+void lsp_free_completions(LspCompletion *items, int count) {
+    for (int i=0; i<count; i++) {
+        SDL_free(items[i].label);
+        SDL_free(items[i].insert);
+        SDL_free(items[i].filter);
+        SDL_free(items[i].detail);
+        SDL_free(items[i].sort);
+    }
+    SDL_free(items);
+}
+
+static const char *string_field(const cJSON *object, const char *name) {
+    const cJSON *item=cJSON_GetObjectItemCaseSensitive(object,name);
+    return cJSON_IsString(item) ? item->valuestring : NULL;
+}
+
+// Servers may send snippets even when told not to: $1, ${2:name} and $0 become plain text.
+static void strip_snippet(char *text) {
+    char *out=text;
+    for (char *c=text; *c; c++) {
+        if (*c=='\\' && c[1]) { *out++=*++c; continue; }
+        if (*c=='$' && SDL_isdigit((unsigned char)c[1])) { while (SDL_isdigit((unsigned char)c[1])) c++; continue; }
+        if (*c=='$' && c[1]=='{') {
+            c+=2;
+            while (SDL_isdigit((unsigned char)*c)) c++;
+            if (*c==':') c++;
+            else if (*c=='|') { /* a choice: keep the first one */
+                c++;
+                while (*c && *c!=',' && *c!='|') *out++=*c++;
+                while (*c && *c!='}') c++;
+            }
+            c--;
+            continue;
+        }
+        if (*c=='}') continue;
+        *out++=*c;
+    }
+    *out=0;
+}
+
+static int by_sort(const void *a, const void *b) {
+    const LspCompletion *x=a, *y=b;
+    int order=strcmp(x->sort,y->sort);
+    return order ? order : strcmp(x->label,y->label);
+}
+
+// The answer is a list of items, or {isIncomplete, items}.
+static void take_completion(Lsp *l, const cJSON *result) {
+    l->completion_answered=true;
+    lsp_free_completions(l->completions,l->completion_count);
+    l->completions=NULL;
+    l->completion_count=0;
+    const cJSON *items=cJSON_IsArray(result) ? result : cJSON_GetObjectItemCaseSensitive(result,"items");
+    int n=cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
+    if (!n || !(l->completions=SDL_calloc((size_t)n,sizeof *l->completions))) return;
+    const cJSON *item;
+    cJSON_ArrayForEach(item,items) {
+        const char *label=string_field(item,"label");
+        if (!label || !*label) continue;
+        LspCompletion *c=&l->completions[l->completion_count];
+        c->line=-1;
+        // What goes in: the edit's text, else insertText, else the label.
+        const cJSON *edit=cJSON_GetObjectItemCaseSensitive(item,"textEdit");
+        const char *insert=string_field(edit,"newText");
+        const cJSON *range=cJSON_GetObjectItemCaseSensitive(edit,"range");
+        if (!range) range=cJSON_GetObjectItemCaseSensitive(edit,"insert"); /* an InsertReplaceEdit */
+        if (range) {
+            read_position(range,"start",&c->line,&c->col);
+            const Synced *file=l->utf16 ? synced(l,l->completion_path) : NULL;
+            if (file) c->col=convert_column(file->text,file->length,c->line,c->col,false);
+        }
+        if (!insert) insert=string_field(item,"insertText");
+        if (!insert) insert=label;
+        const char *filter=string_field(item,"filterText");
+        const char *sort=string_field(item,"sortText");
+        const cJSON *details=cJSON_GetObjectItemCaseSensitive(item,"labelDetails");
+        const char *detail=string_field(item,"detail");
+        if (!detail) detail=string_field(details,"description");
+        if (!detail) detail=string_field(details,"detail");
+        c->label=SDL_strdup(label);
+        c->insert=SDL_strdup(insert);
+        c->filter=SDL_strdup(filter ? filter : label);
+        c->sort=SDL_strdup(sort ? sort : label);
+        c->detail=detail && *detail ? SDL_strdup(detail) : NULL;
+        if (!c->label || !c->insert || !c->filter || !c->sort) {
+            lsp_free_completions(c,1);
+            memset(c,0,sizeof *c);
+            continue;
+        }
+        if (number(item,"insertTextFormat")==2) strip_snippet(c->insert);
+        if (c->detail) c->detail[strcspn(c->detail,"\r\n")]=0;
+        l->completion_count++;
+    }
+    SDL_qsort(l->completions,(size_t)l->completion_count,sizeof *l->completions,by_sort);
+}
+
+// A server's request. Those ge cannot answer get an empty result; the settings ones get what
+// the protocol expects, since some servers fail on anything else.
+static void answer(Lsp *l, const cJSON *id, const char *method, const cJSON *params) {
+    cJSON *reply=cJSON_CreateObject();
+    cJSON_AddItemToObject(reply,"id",cJSON_Duplicate(id,true));
+    if (!strcmp(method,"workspace/configuration")) {
+        // One setting for each item asked about; ge has none, so each is null.
+        cJSON *list=cJSON_AddArrayToObject(reply,"result");
+        int n=cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(params,"items"));
+        for (int i=0; i<n; i++) cJSON_AddItemToArray(list,cJSON_CreateNull());
+    } else if (!strcmp(method,"workspace/workspaceFolders")) {
+        char top[1024];
+        SDL_strlcpy(top,l->root,sizeof top);
+        size_t n=strlen(top);
+        if (n>1 && top[n-1]=='/') top[n-1]=0;
+        char *uri=uri_for(top);
+        cJSON *folder=cJSON_CreateObject();
+        cJSON_AddStringToObject(folder,"uri",uri ? uri : "");
+        const char *base=strrchr(top,'/');
+        cJSON_AddStringToObject(folder,"name",base && base[1] ? base+1 : top);
+        cJSON_AddItemToArray(cJSON_AddArrayToObject(reply,"result"),folder);
+        SDL_free(uri);
+    } else cJSON_AddNullToObject(reply,"result");
+    send(l,reply);
+}
+
+char *lsp_take_message(Lsp *l) {
+    if (!*l->message) return NULL;
+    char *text=SDL_strdup(l->message);
+    *l->message=0;
+    return text;
+}
+
 bool lsp_poll(Lsp *l) {
     if (!l->lock) return false;
     SDL_LockMutex(l->lock);
@@ -666,20 +830,32 @@ bool lsp_poll(Lsp *l) {
         const cJSON *id=cJSON_GetObjectItemCaseSensitive(json,"id");
         const cJSON *method=cJSON_GetObjectItemCaseSensitive(json,"method");
         const cJSON *params=cJSON_GetObjectItemCaseSensitive(json,"params");
-        if (cJSON_IsString(method) && id) {
-            // The server asks something ge does not offer: answer with nothing.
-            cJSON *reply=cJSON_CreateObject();
-            cJSON_AddItemToObject(reply,"id",cJSON_Duplicate(id,true));
-            cJSON_AddNullToObject(reply,"result");
-            send(l,reply);
-        } else if (cJSON_IsString(method)) {
+        if (cJSON_IsString(method) && id) answer(l,id,method->valuestring,params);
+        else if (cJSON_IsString(method)) {
             if (!strcmp(method->valuestring,"textDocument/publishDiagnostics")) {
                 take_diagnostics(l,params);
+                changed=true;
+            } else if (!strcmp(method->valuestring,"window/showMessage") && number(params,"type")==1) {
+                // Errors only: servers send information and warnings this way too.
+                const char *text=string_field(params,"message");
+                SDL_snprintf(l->message,sizeof l->message,"%s: %s",l->name,text ? text : "error");
+                l->message[strcspn(l->message,"\r\n")]=0;
                 changed=true;
             }
         } else if (cJSON_IsNumber(id)) {
             const cJSON *result=cJSON_GetObjectItemCaseSensitive(json,"result");
-            if (id->valueint==l->init_id) {
+            const cJSON *error=cJSON_GetObjectItemCaseSensitive(json,"error");
+            if (id->valueint==l->init_id && error) {
+                // The server is running but refused to start work, such as when it cannot find
+                // something it needs. It is no use after that, so it counts as stopped.
+                const char *why=string_field(error,"message");
+                SDL_snprintf(l->failure,sizeof l->failure,"%s could not start: %s",l->name,why ? why : "unknown error");
+                l->failure[strcspn(l->failure,"\r\n")]=0;
+                changed=true;
+            } else if (id->valueint==l->completion_id) {
+                take_completion(l,result);
+                changed=true;
+            } else if (id->valueint==l->init_id) {
                 // The server says how it counts columns: positionEncoding is the standard answer,
                 // offsetEncoding is clangd's older one. Without either it counts UTF-16 units.
                 const cJSON *caps=cJSON_GetObjectItemCaseSensitive(result,"capabilities");
@@ -827,6 +1003,28 @@ bool lsp_hover(Lsp *l, const char *path, int line, int col) {
     l->hover_answered=false;
     l->hover_id=id;
     return true;
+}
+
+bool lsp_completion(Lsp *l, const char *path, int line, int col) {
+    int id=ask_at(l,"textDocument/completion",path,line,col);
+    if (!id) return false;
+    l->completion_answered=false;
+    l->completion_id=id;
+    absolute(l,path,l->completion_path,sizeof l->completion_path);
+    return true;
+}
+
+// Completions come with UTF-16 columns from some servers; ge wants bytes.
+LspCompletion *lsp_take_completion(Lsp *l, bool *answered, int *count) {
+    *answered=l->completion_answered;
+    *count=0;
+    if (!l->completion_answered) return NULL;
+    l->completion_answered=false;
+    LspCompletion *items=l->completions;
+    *count=l->completion_count;
+    l->completions=NULL;
+    l->completion_count=0;
+    return items;
 }
 
 char *lsp_take_hover(Lsp *l, bool *answered) {

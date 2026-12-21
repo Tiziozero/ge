@@ -867,34 +867,53 @@ static void draw_hover(View *v, int w, int h) {
 
 // The words Ctrl+x offers, in a card just below the word being typed, or above it when there is
 // no room below. The part already typed shows in the accent color.
+static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color);
+
+// The list under the cursor. Each line shows the suggestion, what is typed so far in the accent
+// color, and on the right, for a language server's suggestion, its type or signature.
 static void draw_completion(View *v, int w, int h) {
-    enum { MOST_ROWS=8, MOST_COLUMNS=48 };
+    enum { MOST_ROWS=10, MOST_COLUMNS=72 };
     Completion *c=&v->completion;
     const Page *page=&v->workspace->pages[v->workspace->active];
     const Panel *panel=&page->panels[page->layout.focus];
-    if (panel->kind!=PANEL_EDITOR || panel->id!=c->panel || v->modal.mode!=INSERT || v->caret_line<0) return;
+    if (!c->count || panel->kind!=PANEL_EDITOR || panel->id!=c->panel || v->modal.mode!=INSERT || v->caret_line<0) return;
     const Document *d=&panel->editor.doc;
-    size_t cursor=panel->editor.caret.cursor, typed=cursor-c->start;
+    size_t cursor=panel->editor.caret.cursor;
     int typed_columns=0;
     for (size_t i=c->start;i<cursor;i++) if ((d->bytes[i]&0xc0)!=0x80) typed_columns++;
     int rows=SDL_min(c->count,MOST_ROWS);
     // Scroll only as far as needed to keep the selection on show.
     if (c->selected<c->top) c->top=c->selected;
     if (c->selected>=c->top+rows) c->top=c->selected-rows+1;
-    int widest=0;
-    for (int i=c->top;i<c->top+rows;i++) widest=SDL_max(widest,text_width(v,v->font,c->words[i]));
-    int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+2*PAD,w-2*MARGIN);
+    int widest=0, widest_detail=0;
+    for (int i=c->top;i<c->top+rows;i++) {
+        widest=SDL_max(widest,text_width(v,v->font,c->items[i].label));
+        if (c->items[i].detail) widest_detail=SDL_max(widest_detail,text_width(v,ui_font(v),c->items[i].detail));
+    }
+    int detail_room=widest_detail ? SDL_min(widest_detail,24*v->cell)+2*PAD : 0;
+    int width=SDL_min(SDL_min(widest,MOST_COLUMNS*v->cell)+detail_room+2*PAD,w-2*MARGIN);
     Rect box={SDL_clamp(v->caret_x-typed_columns*v->cell-PAD,MARGIN,SDL_max(MARGIN,w-MARGIN-width)),
               v->caret_y+v->height+2,width,rows*v->height+PAD};
     if (box.y+box.h>h-v->bar-MARGIN) box.y=v->caret_y-box.h-4;
     card(v,box,veil(v,9),border_color(v));
     clip_to(v,inset(box,4));
     for (int i=c->top;i<c->top+rows;i++) {
+        const Choice *item=&c->items[i];
         int y=box.y+PAD/2+(i-c->top)*v->height, x=box.x+PAD;
         if (i==c->selected) rounded(v,(Rect){box.x+4,y-2,box.w-8,v->height},6,veil(v,20));
-        const char *word=c->words[i];
+        const char *word=item->label;
+        size_t len=strlen(word), start=SDL_min(item->start,cursor), typed=cursor-start;
+        // What is typed shows in the accent color where the label begins with it.
+        if (typed>len || SDL_strncasecmp(word,d->bytes+start,typed)) typed=0;
+        // A long label is cut where the details begin.
+        clip_to(v,(Rect){box.x+4,box.y+4,box.w-8-detail_room,box.h-8});
         label(v,x,y,word,typed,tint(v,THEME_ROSE));
-        label(v,x+span_width(v,v->font,word,typed),y,word+typed,strlen(word+typed),tint(v,THEME_TEXT));
+        label(v,x+span_width(v,v->font,word,typed),y,word+typed,len-typed,tint(v,item->server ? THEME_FOAM : THEME_TEXT));
+        clip_to(v,inset(box,4));
+        if (item->detail) {
+            Rect row={box.x+box.w-detail_room,y-2,detail_room-PAD,v->height};
+            ellipsized(v,row.x+PAD,row,row.w-PAD,item->detail,tint(v,THEME_SUBTLE));
+        }
     }
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
@@ -1435,7 +1454,7 @@ void draw(View *v) {
             [ENTRY_FILE_IDLE]="",[ENTRY_FILE_CREATE]="New file",[ENTRY_FOLDER_CREATE]="New folder",
             [ENTRY_FILE_RENAME]="Rename to",[ENTRY_FILE_DELETE]="",[ENTRY_FILTER]="Filter",
             [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder",
-            [ENTRY_BOOKMARK_ADD]="Bookmark",[ENTRY_BOOKMARK_EDIT]="Change bookmark to", [ENTRY_LUA]="Lua"
+            [ENTRY_BOOKMARK_ADD]="Bookmark",[ENTRY_BOOKMARK_EDIT]="Change bookmark to", [ENTRY_LUA]="Lua", [ENTRY_COMMAND]=":"
         };
         const char *caption=captions[v->file_action];
         Rect row={PAD,h-v->bar,w-2*PAD,v->bar};

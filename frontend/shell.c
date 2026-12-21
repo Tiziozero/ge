@@ -1,4 +1,5 @@
 #include "shell.h"
+#include "../engine/types.h"
 #include <string.h>
 
 static void append(Shell *s, const char *bytes, size_t n) {
@@ -56,7 +57,7 @@ void shell_start(Shell *s) {
     }
 finish:
     if (!s->process)
-        SDL_snprintf(s->output,sizeof s->output,"Cannot start cmd.exe (%lu)",GetLastError());
+        SDL_snprintf(s->output,sizeof s->output,"Cannot start cmd.exe (%" PRIu32 ")",(u32)GetLastError());
     s->used=strlen(s->output);
     if (input!=INVALID_HANDLE_VALUE) CloseHandle(input);
     if (write_end) CloseHandle(write_end);
@@ -135,9 +136,10 @@ void shell_destroy(Shell *s) {
 }
 #endif
 
-// Keep a command for Up to bring back, unless it repeats the last one.
-void history_remember(CommandHistory *h,const char *command) {
-    if (!*command || (h->count && !strcmp(h->entries[h->count-1],command))) return;
+// Add a command to the end, unless it repeats the last one, dropping the oldest when full.
+static void add_entry(CommandHistory *h,const char *command) {
+    if (!*command || strchr(command,'\n') || strchr(command,'\r')) return;
+    if (h->count && !strcmp(h->entries[h->count-1],command)) return;
     char *copy=SDL_strdup(command);
     if (!copy) return;
     if (h->count==(int)SDL_arraysize(h->entries)) {
@@ -146,6 +148,66 @@ void history_remember(CommandHistory *h,const char *command) {
         h->count--;
     }
     h->entries[h->count++]=copy;
+}
+
+static void drop_entries(CommandHistory *h) {
+    for (int i=0;i<h->count;i++) SDL_free(h->entries[i]);
+    h->count=h->at=0;
+}
+
+// Replace the entries with the file's, one command a line, oldest first. A missing file is an
+// empty history; one that is there but cannot be read leaves the entries as they are.
+void history_load(CommandHistory *h) {
+    if (!h->file) return;
+    size_t length=0;
+    char *text=SDL_LoadFile(h->file,&length);
+    if (!text && SDL_GetPathInfo(h->file,NULL)) return;
+    drop_entries(h);
+    for (char *line=text;line && *line;) {
+        char *end=line+strcspn(line,"\r\n");
+        bool last=!*end;
+        *end=0;
+        add_entry(h,line);
+        line=last ? end : end+1;
+    }
+    SDL_free(text);
+    h->at=h->count;
+}
+
+// Written beside the file and then moved over it, so another window never reads half a file.
+static void save_entries(const CommandHistory *h) {
+    size_t length=0;
+    for (int i=0;i<h->count;i++) length+=strlen(h->entries[i])+1;
+    char *text=SDL_malloc(length+1), *temporary=NULL;
+    if (!text || SDL_asprintf(&temporary,"%s.new",h->file)<0) { SDL_free(text); return; }
+    char *at=text;
+    for (int i=0;i<h->count;i++) {
+        size_t n=strlen(h->entries[i]);
+        memcpy(at,h->entries[i],n);
+        at[n]='\n';
+        at+=n+1;
+    }
+    if (SDL_SaveFile(temporary,text,length) && !SDL_RenamePath(temporary,h->file)) SDL_RemovePath(temporary);
+    SDL_free(temporary);
+    SDL_free(text);
+}
+
+void history_keep(CommandHistory *h,const char *name) {
+    char *folder=SDL_GetPrefPath("","ge");
+    SDL_free(h->file);
+    h->file=NULL;
+    if (folder && SDL_asprintf(&h->file,"%s%s",folder,name)<0) h->file=NULL;
+    SDL_free(folder);
+    history_load(h);
+}
+
+// Keep a command for Up to bring back. Other windows may have added to the file since it was
+// read, so it is read again first and theirs are kept too.
+void history_remember(CommandHistory *h,const char *command) {
+    history_load(h);
+    add_entry(h,command);
+    if (h->file) save_entries(h);
+    h->at=h->count;
 }
 
 // Down past the newest entry restores the text present before the first Up.
@@ -158,7 +220,8 @@ const char *history_recall(CommandHistory *h,const char *draft,bool back) {
 }
 
 void history_clear(CommandHistory *h) {
-    for (int i=0;i<h->count;i++) SDL_free(h->entries[i]);
+    drop_entries(h);
+    SDL_free(h->file);
     *h=(CommandHistory){0};
 }
 

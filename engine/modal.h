@@ -25,7 +25,7 @@ typedef enum {
     SORT_DIR, TOGGLE_HIDDEN, POINTER_TOGGLE, POINTER_RANGE,
     JUMP_BACK, JUMP_FORWARD, RECORD_MACRO, PLAY_MACRO, REPLAY_MACRO, GREP_WORD, SEARCH_BACK, REPEAT_CHANGE, NEXT_TAB, PREVIOUS_TAB, NEW_WINDOW, FULLSCREEN, DEFINITION, HOVER, NEXT_ERROR, PREVIOUS_ERROR,
     BOOKMARKS, BOOKMARK_ADD, BOOKMARK_1, BOOKMARK_2, BOOKMARK_3, BOOKMARK_4, BOOKMARK_5, BOOKMARK_6, BOOKMARK_7, BOOKMARK_8, BOOKMARK_9,
-    COMMAND_PALETTE, LUA_EXECUTOR, NEW_TERMINAL, NEW_EXPLORER, REVEAL_IN_EXPLORER, COMPLETE, RUN_LUA, COMMAND_COUNT
+    COMMAND_PALETTE, LUA_EXECUTOR, COMMAND_PROMPT, NEW_TERMINAL, NEW_EXPLORER, REVEAL_IN_EXPLORER, COMPLETE, RUN_LUA, COMMAND_COUNT
 } Command;
 
 typedef struct {
@@ -95,7 +95,8 @@ typedef struct {
     char *name;
     char **args;      /* the program, then its arguments */
     char **languages;
-    int arg_count, language_count;
+    char **markers;   /* root_markers: files that show a project uses this server; none means always */
+    int arg_count, language_count, marker_count;
 } LspServer;
 typedef struct {
     Binding entries[1024];

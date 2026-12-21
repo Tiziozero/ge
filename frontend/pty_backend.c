@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include "pty_backend.h"
+#include "../engine/types.h"
 
 struct Pty {
     HPCON console;
@@ -142,7 +143,7 @@ cleanup:
     if (out) CloseHandle(out);
     if (!ok) {
         pty_close(p);
-        SDL_SetError("ConPTY start failed (0x%lx). Check GE_SHELL.",(unsigned long)code);
+        SDL_SetError("ConPTY start failed (0x%" PRIx32 "). Check GE_SHELL.",(u32)code);
         return NULL;
     }
     CloseHandle(proc.hThread);

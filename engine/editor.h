@@ -1,12 +1,13 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include "types.h"
 
 typedef struct {
     char *bytes;
     size_t length, capacity;
     bool dirty, crlf;
-    unsigned long changes; /* counts edits, so a language server knows when to look again */
+    u64 changes; /* counts edits, so a language server knows when to look again */
     size_t edited_from;    /* the first byte any edit touched since the view last caught up; SIZE_MAX for none */
 } Document;
 

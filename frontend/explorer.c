@@ -84,7 +84,7 @@ static bool list_directory(Explorer *x, const char *dir) {
     if (search==INVALID_HANDLE_VALUE) {
         DWORD code=GetLastError();
         // An empty drive root has no entries at all, not even . and ..
-        return code==ERROR_FILE_NOT_FOUND ? true : SDL_SetError("Cannot open %s (Windows error %lu).",dir,(unsigned long)code);
+        return code==ERROR_FILE_NOT_FOUND ? true : SDL_SetError("Cannot open %s (Windows error %" PRIu32 ").",dir,(u32)code);
     }
     int this_year=current_year();
     bool ok=true;
@@ -445,7 +445,7 @@ static bool windows_error(DWORD code) {
     if (code==ERROR_SHARING_VIOLATION)
         return SDL_SetError("Another program is using this file or folder.");
     if (code==ERROR_ACCESS_DENIED) return SDL_SetError("Access denied.");
-    return SDL_SetError("File operation failed (Windows error %lu).",(unsigned long)code);
+    return SDL_SetError("File operation failed (Windows error %" PRIu32 ").",(u32)code);
 }
 #else
 static bool posix_error(void) {
@@ -512,7 +512,7 @@ bool change_entry(FileAction action,const char *oldpath,const char *path) {
 // On Linux and macOS the new file keeps the old one's permissions.
 bool write_file(const char *path,const void *bytes,size_t length) {
     char *temp=NULL;
-    if (SDL_asprintf(&temp,"%s.ge-%llu.tmp",path,(unsigned long long)SDL_GetTicksNS())<0)
+    if (SDL_asprintf(&temp,"%s.ge-%" PRIu64 ".tmp",path,(u64)SDL_GetTicksNS())<0)
         return SDL_SetError("Out of memory.");
     bool written=SDL_SaveFile(temp,bytes,length);
 #ifndef _WIN32
@@ -712,7 +712,7 @@ static bool transfer(FileJob *job,int index) {
         // Finish the new file before the old one is replaced.
         char *temp=NULL;
         bool renamed=job->kind==JOB_MOVE && SDL_RenamePath(from,to);
-        ok=renamed || (SDL_asprintf(&temp,"%s.ge-%llu.tmp",job->dir,(unsigned long long)SDL_GetTicksNS())>=0 &&
+        ok=renamed || (SDL_asprintf(&temp,"%s.ge-%" PRIu64 ".tmp",job->dir,(u64)SDL_GetTicksNS())>=0 &&
                        copy_tree(job,from,temp));
         if (ok && !renamed && !SDL_RenamePath(temp,to)) {
             char why[512];
