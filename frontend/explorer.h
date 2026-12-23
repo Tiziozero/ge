@@ -24,7 +24,7 @@ typedef struct {
 typedef enum {
     ENTRY_FILE_IDLE, ENTRY_FILE_CREATE, ENTRY_FOLDER_CREATE, ENTRY_FILE_RENAME,
     ENTRY_FILE_DELETE, ENTRY_FILTER, ENTRY_OPEN, ENTRY_SAVE, ENTRY_MOVE,
-    ENTRY_BOOKMARK_ADD, ENTRY_BOOKMARK_EDIT, ENTRY_LUA, ENTRY_COMMAND
+    ENTRY_CWD, ENTRY_BOOKMARK_ADD, ENTRY_BOOKMARK_EDIT, ENTRY_LUA, ENTRY_COMMAND
 } FileAction;
 
 typedef struct { char **paths; int count; bool cut; } FileList;
@@ -58,6 +58,8 @@ char *path_below(const char *folder,const char *path);
 const char *base_name(const char *path);
 // The full path of a file or folder, relative ones taken from the current folder. Free with SDL_free.
 char *absolute_path(const char *path);
+char *document_path(const char *path);
+bool set_working_directory(const char *path);
 bool write_file(const char *path,const void *bytes,size_t length);
 bool path_exists(const char *path);
 bool entry_chosen(const Explorer *x,int index);

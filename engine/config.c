@@ -2,6 +2,7 @@
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,7 @@ static const char *const names[COMMAND_COUNT] = {
     [FIRST_MATCH]="first_match", [NEXT_USE]="next_use", [PARAGRAPH_UP]="paragraph_up",
     [PARAGRAPH_DOWN]="paragraph_down", [LINE_TEXT]="line_text", [REPEAT_SEEK]="repeat_find",
     [REVERSE_SEEK]="reverse_find", [ERASE]="backspace", [REMOVE_NEXT]="delete_next",
-    [NEWLINE]="newline", [TAB_CHAR]="tab", [BELOW]="open_below", [ABOVE]="open_above", [YANK]="yank",
+    [NEWLINE]="newline", [TAB_CHAR]="tab", [LITERAL_TAB]="literal_tab", [BELOW]="open_below", [ABOVE]="open_above", [YANK]="yank",
     [YANK_LINE]="yank_line", [PUT_AFTER]="put_after", [PUT_BEFORE]="put_before", [UNDO_EDIT]="undo",
     [REDO_EDIT]="redo", [OTHER_BRANCH]="other_branch", [REPLACE_CHAR]="replace_char",
     [JOIN_LINES]="join_lines", [REPLACE_MODE]="replace_mode", [SWAP_CASE]="swap_case",
@@ -53,7 +54,7 @@ static const char *const names[COMMAND_COUNT] = {
     [RECORD_MACRO]="record_macro", [PLAY_MACRO]="play_macro", [REPLAY_MACRO]="replay_macro",
     [GREP_WORD]="grep_word", [SEARCH_BACK]="search_back", [REPEAT_CHANGE]="repeat_change",
     [NEXT_TAB]="next_tab", [PREVIOUS_TAB]="previous_tab", [NEW_WINDOW]="open_folder_window",
-    [FULLSCREEN]="fullscreen", [DEFINITION]="definition", [HOVER]="hover", [NEXT_ERROR]="next_error",
+    [MAXIMIZE_WINDOW]="maximize", [SET_CWD]="set_cwd", [FULLSCREEN]="fullscreen", [DEFINITION]="definition", [HOVER]="hover", [NEXT_ERROR]="next_error",
     [PREVIOUS_ERROR]="previous_error", [BOOKMARKS]="bookmarks", [BOOKMARK_ADD]="bookmark_add",
     [BOOKMARK_1]="bookmark_1", [BOOKMARK_2]="bookmark_2", [BOOKMARK_3]="bookmark_3",
     [BOOKMARK_4]="bookmark_4", [BOOKMARK_5]="bookmark_5", [BOOKMARK_6]="bookmark_6",
@@ -497,6 +498,28 @@ Command command_named(const char *name) {
     return NONE;
 }
 
+void key_modifiers(char *key, bool legacy) {
+    static const char *const prefixes[]={"ctrl+","alt+","shift+"};
+    for (char *p=key; *p;) {
+        size_t length=0;
+        for (size_t i=0;i<sizeof prefixes/sizeof prefixes[0];i++) {
+            const char *prefix=prefixes[i];
+            size_t n=strlen(prefix);
+            if (tolower((unsigned char)*p)==*prefix && !strncmp(p+1,prefix+1,n-1)) {
+                *p=legacy ? (char)toupper(*prefix) : *prefix;
+                length=n;
+                break;
+            }
+        }
+        if (length) p+=length;
+        else {
+            p=strchr(p,',');
+            if (!p) break;
+            p++;
+        }
+    }
+}
+
 static int set_keymap(lua_State *L) {
     static const char *const modes[]={"normal","insert","visual","all",NULL};
     static const Mode mode_ids[]={NORMAL,INSERT,VISUAL,ANY};
@@ -509,6 +532,7 @@ static int set_keymap(lua_State *L) {
     const char *key=string_arg(L,3);
     luaL_argcheck(L,strlen(key)<sizeof b.key && !strpbrk(key," \r\t\n"),3,"invalid key or sequence");
     strcpy(b.key,key);
+    key_modifiers(b.key,false);
     // The action is a name, or a function to call.
     bool function=lua_isfunction(L,4);
     if (function) b.command=RUN_LUA;
@@ -519,7 +543,7 @@ static int set_keymap(lua_State *L) {
     }
     for (int i=0;i<map->count;i++) {
         const Binding *old=&map->entries[i];
-        if (old->scope==b.scope && old->mode==b.mode && !strcmp(old->key,key))
+        if (old->scope==b.scope && old->mode==b.mode && !strcmp(old->key,b.key))
             return luaL_error(L,"duplicate binding for %s %s %s",scope_names[b.scope],lua_tostring(L,2),key);
     }
     if ((size_t)map->count==sizeof map->entries/sizeof map->entries[0])

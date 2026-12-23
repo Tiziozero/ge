@@ -219,6 +219,7 @@ Pty *pty_open(int cols,int rows,const char *dir) {
         }
         setenv("TERM","xterm-256color",1);
         execlp(shell,shell,"-i",(char *)NULL);
+        perror(shell);
         _exit(127);
     }
     if (p->child<0) {
@@ -228,8 +229,14 @@ Pty *pty_open(int cols,int rows,const char *dir) {
         return NULL;
     }
     if (folder>=0) close(folder);
-    fcntl(p->fd,F_SETFD,FD_CLOEXEC);
-    fcntl(p->fd,F_SETFL,O_NONBLOCK);
+    int flags=fcntl(p->fd,F_GETFL);
+    if (flags<0 || fcntl(p->fd,F_SETFL,flags|O_NONBLOCK)<0 ||
+        fcntl(p->fd,F_SETFD,FD_CLOEXEC)<0) {
+        int why=errno;
+        pty_close(p);
+        SDL_SetError("Cannot configure terminal: %s",strerror(why));
+        return NULL;
+    }
     return p;
 }
 

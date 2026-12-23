@@ -5,11 +5,6 @@
 #include <SDL3/SDL_main.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <direct.h>
-#else
-#include <unistd.h>
-#endif
 
 enum { MAX_JUMPS=64, MACROS=26 };
 // Lines and columns (in bytes, from 0) rather than offsets, so edits elsewhere in the file
@@ -26,7 +21,7 @@ typedef struct {
     bool reported;          /* its failure has been shown once */
     bool asked_definition;  /* waiting for its answer to the last gd */
     bool asked_hover;       /* and to the last K */
-    bool asked_completion;  /* and to the last Ctrl+x */
+    bool asked_completion;  /* and to the last ctrl+x */
     bool used;              /* an open file needed it the last time servers were looked at */
     char *hover;            /* its hover answer, kept until every server asked has answered */
     char root[1024];        /* the project folder it was started in */
@@ -269,12 +264,15 @@ static int ask(App *a,const char *heading,const char *detail,const char *const *
 static bool save(App *a,const char *path) {
     if (panel(a)->kind!=PANEL_EDITOR) return false;
     Document *doc=&panel(a)->editor.doc;
-    bool ok=write_file(path,doc->bytes,doc->length);
-    if (!ok) error(a,SDL_GetError());
+    bool renamed=path!=panel(a)->path;
+    char *full=renamed ? document_path(path) : NULL;
+    if (renamed && !full) { error(a,"Cannot resolve the save path."); return false; }
+    bool ok=write_file(renamed ? full : path,doc->bytes,doc->length);
+    if (!ok) { SDL_free(full); error(a,SDL_GetError()); }
     else {
-        if (path!=panel(a)->path) {
+        if (renamed) {
             SDL_free(panel(a)->path);
-            panel(a)->path=SDL_strdup(path);
+            panel(a)->path=full;
         }
         title(a);
         doc->dirty=false;
@@ -464,7 +462,7 @@ static bool open_target(App *a, const char *path, OpenTarget target) {
         return false;
     }
     Panel next={.id=new_panel_id()};
-    next.path=SDL_strdup(path);
+    next.path=document_path(path);
     if (!next.path || !read_panel(a,&next,path)) {
         error(a,SDL_GetError());
         destroy_panel(&next);
@@ -684,7 +682,7 @@ static Command sequence_key(App *a, Scope scope, Mode mode, const char *name, Co
     v->sequence[0]=0;
     *consumed=continued;
     if (n<0 || n>=(int)sizeof keys-1) return NONE;
-    cmd=lookup(&a->map,scope,mode,keys);
+    if (continued) cmd=lookup(&a->map,scope,mode,keys);
     if (cmd!=NONE) { *consumed=false; return cmd; }
     for (int i=0;i<a->map.count;i++) {
         Binding *b=&a->map.entries[i];
@@ -759,7 +757,7 @@ static void run_in_terminal(App *a,const char *command) {
     terminal_input(p->terminal,"Return",false);
 }
 
-// Run a command with its output in a box over the panes, as Alt+; does. In an explorer it runs
+// Run a command with its output in a box over the panes, as alt+; does. In an explorer it runs
 // in the folder on show.
 static bool run_shell(App *a,const char *command) {
     Shell *shell=&a->view.shell;
@@ -1236,7 +1234,7 @@ static void filename_key(App *a,const char *text,Command cmd) {
                             v->file_action==ENTRY_COMMAND ? &a->command_history : NULL;
     Explorer *x=&panel(a)->explorer;
     bool filtering=v->file_action==ENTRY_FILTER;
-    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE ||
+    bool choosing=v->file_action==ENTRY_OPEN || v->file_action==ENTRY_SAVE || v->file_action==ENTRY_MOVE || v->file_action==ENTRY_CWD ||
                   v->file_action==ENTRY_BOOKMARK_ADD || v->file_action==ENTRY_BOOKMARK_EDIT;
     switch (text ? NONE : cmd) {
     case ESCAPE:
@@ -1320,6 +1318,7 @@ static void complete_path(View *v) {
     int found=0;
     for (int i=0;i<list.total;i++) {
         Entry item=list.entries[i];
+        if (v->file_action==ENTRY_CWD && !item.directory) continue;
         if (SDL_strncasecmp(item.name,name,typed)) continue;
         if (!found++) {
             match=item.name;
@@ -1379,6 +1378,16 @@ static void finish_move(App *a) {
     SDL_free(dir);
 }
 
+static bool change_directory(App *a,const char *path) {
+    // The file finder and grep workers resolve names relative to the process directory.
+    if (a->view.search.mode) search_reset(&a->view.search);
+    note_bookmarks(a,NULL);
+    if (!set_working_directory(path)) { error(a,SDL_GetError()); return false; }
+    reset_servers(a);
+    bookmarks_free(&a->marks);
+    return true;
+}
+
 static void finish_path(App *a) {
     View *v=&a->view;
     if (!*v->entry_name) return;
@@ -1390,7 +1399,10 @@ static void finish_path(App *a) {
     char *path=resolve_path(v->entry_name);
     if (!path) { error(a,"Out of memory."); return; }
     bool done=false;
-    if (v->file_action==ENTRY_OPEN && discard(a)) {
+    if (v->file_action==ENTRY_CWD) {
+        done=change_directory(a,path);
+        if (done) SDL_snprintf(v->hint,sizeof v->hint,"Working directory: %s",path);
+    } else if (v->file_action==ENTRY_OPEN && discard(a)) {
         push_jump(a,panel(a)->editor.caret.cursor);
         done=load(a,path);
     } else if (v->file_action==ENTRY_OPEN) done=false;
@@ -1574,7 +1586,7 @@ static void open_bookmark(App *a, int index, OpenTarget target) {
     SDL_free(path);
 }
 
-// Alt+Shift+1 to 9: read the list fresh, then open one.
+// alt+shift+1 to 9: read the list fresh, then open one.
 static void jump_bookmark(App *a, int index) {
     if (!bookmarks_load(&a->marks)) { error(a,SDL_GetError()); return; }
     open_bookmark(a,index,OPEN_HERE);
@@ -1736,7 +1748,7 @@ static void dispatch_key(App *a, const char *name, bool printable) {
 
 static bool ask_servers(App *a, Question question, bool quiet);
 
-// Ctrl+x: offer what the language servers suggest at the cursor, then the words in open files
+// ctrl+x: offer what the language servers suggest at the cursor, then the words in open files
 // that start with what is typed before it. The words show at once; the servers' suggestions go
 // in ahead of them as they answer.
 static void open_completion(App *a) {
@@ -1840,6 +1852,14 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         else reload_map(a);
         return;
     }
+    if (cmd==MAXIMIZE_WINDOW) {
+        SDL_WindowFlags flags=SDL_GetWindowFlags(a->window);
+        if (!(flags & SDL_WINDOW_FULLSCREEN)) {
+            bool ok=flags & SDL_WINDOW_MAXIMIZED ? SDL_RestoreWindow(a->window) : SDL_MaximizeWindow(a->window);
+            if (!ok) error(a,SDL_GetError());
+        }
+        return;
+    }
     if (cmd==FULLSCREEN) {
         bool full=(SDL_GetWindowFlags(a->window) & SDL_WINDOW_FULLSCREEN)!=0;
         if (!SDL_SetWindowFullscreen(a->window,!full)) error(a,SDL_GetError());
@@ -1931,9 +1951,9 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
             SDL_free(clip);
         }
         else if (cmd==TERM_ENTER) terminal_input(term,"Return",false);
-        // AltGr and the right Alt key type characters, which already arrive as text.
-        else if (!printable && SDL_strstr(name,"Alt+") &&
-                 (SDL_strstr(name,"Ctrl+") || !(SDL_GetModState() & SDL_KMOD_LALT))) return;
+        // AltGr and the right alt key type characters, which already arrive as text.
+        else if (!printable && SDL_strstr(name,"alt+") &&
+                 (SDL_strstr(name,"ctrl+") || !(SDL_GetModState() & SDL_KMOD_LALT))) return;
         else terminal_input(term,name,printable);
         return;
     }
@@ -2095,6 +2115,17 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
             SDL_strlcpy(shell->dir,old->kind==PANEL_EXPLORER ? old->explorer.dir : "",sizeof shell->dir);
         }
         break;
+    case SET_CWD: {
+        char *here=SDL_GetCurrentDirectory();
+        const char *seed=old->kind==PANEL_EXPLORER ? old->explorer.dir : here;
+        if (!seed || strlen(seed)>=sizeof a->view.entry_name) error(a,"Cannot display the working directory.");
+        else {
+            open_prompt(&a->view,ENTRY_CWD,seed);
+            a->view.entry_anchor=0;
+        }
+        SDL_free(here);
+        return;
+    }
     case OPEN_FILE: prompt_path(a,ENTRY_OPEN); return;
     case SAVE_FILE: case SAVE_AS:
         if (old->path && cmd==SAVE_FILE) save(a,old->path);
@@ -2282,7 +2313,7 @@ static void key(App *a, SDL_KeyboardEvent k) {
     const char *name=NULL;
     char letter[2]={0};
     switch (k.key) {
-    // Holding Shift for a capital must not cancel a pending count or operator.
+    // Holding shift for a capital must not cancel a pending count or operator.
     case SDLK_LSHIFT: case SDLK_RSHIFT: case SDLK_LCTRL: case SDLK_RCTRL: case SDLK_LALT: case SDLK_RALT:
     case SDLK_LGUI: case SDLK_RGUI: case SDLK_MODE: case SDLK_CAPSLOCK: case SDLK_NUMLOCKCLEAR: return;
     case SDLK_ESCAPE: name="Escape"; break;
@@ -2316,12 +2347,12 @@ static void key(App *a, SDL_KeyboardEvent k) {
         if (!name || !*name) return;
     }
     char token[48];
-    SDL_snprintf(token,sizeof token,"%s%s%s%s",ctrl ? "Ctrl+" : "",alt ? "Alt+" : "",
-                 (k.mod & SDL_KMOD_SHIFT) ? "Shift+" : "",name);
+    SDL_snprintf(token,sizeof token,"%s%s%s%s",ctrl ? "ctrl+" : "",alt ? "alt+" : "",
+                 (k.mod & SDL_KMOD_SHIFT) ? "shift+" : "",name);
     if (ctrl && k.repeat) {
         Scope scope=input_scope(&a->view,panel(a)->kind);
         Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope,panel(a)),token);
-        // Holding Ctrl repeats only keys that are safe to repeat, and every key a terminal gets.
+        // Holding ctrl repeats only keys that are safe to repeat, and every key a terminal gets.
         bool editing=(repeat>=ERASE_WORD && repeat<=WORD_RIGHT) || repeat==UNDO_EDIT || repeat==REDO_EDIT;
         if (repeat!=HALF_DOWN && repeat!=HALF_UP && repeat!=ZOOM_IN && repeat!=ZOOM_OUT &&
             repeat!=JUMP_BACK && repeat!=JUMP_FORWARD && !editing &&
@@ -2339,9 +2370,9 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     SDL_Keymod mods=SDL_GetModState();
     char token[48];
     SDL_snprintf(token,sizeof token,"%s%s%sMouse%u",
-                 mods & (SDL_KMOD_CTRL|SDL_KMOD_GUI) ? "Ctrl+" : "",
-                 mods & SDL_KMOD_ALT ? "Alt+" : "",
-                 mods & SDL_KMOD_SHIFT ? "Shift+" : "",(unsigned)button.button);
+                 mods & (SDL_KMOD_CTRL|SDL_KMOD_GUI) ? "ctrl+" : "",
+                 mods & SDL_KMOD_ALT ? "alt+" : "",
+                 mods & SDL_KMOD_SHIFT ? "shift+" : "",(unsigned)button.button);
     Scope scope=input_scope(v,panel(a)->kind);
     Command click=lookup(&a->map,scope,input_mode(v,scope,panel(a)),token);
     bool toggling=click==POINTER_TOGGLE, extending=click==POINTER_RANGE;
@@ -2376,7 +2407,7 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
             return;
         }
         if (entry>=0 && toggling) {
-            // The first Ctrl+click also keeps the entry that was already current.
+            // The first ctrl+click also keeps the entry that was already current.
             if (item==before && !chosen_count(x)) x->entries[x->visible[x->selected]].marked=x->selected!=entry;
             commit_range(x);
             Entry *clicked=&x->entries[x->visible[entry]];
@@ -2433,13 +2464,7 @@ static void open_start(App *a,const char *path) {
     SDL_PathInfo info;
     // Open first: a relative path means nothing once we are inside the folder.
     if (load(a,path) && SDL_GetPathInfo(path,&info) && info.type==SDL_PATHTYPE_DIRECTORY) {
-#ifdef _WIN32
-        wchar_t *dir=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",path,SDL_strlen(path)+1);
-        if (dir) _wchdir(dir);
-        SDL_free(dir);
-#else
-        if (chdir(path)) {}
-#endif
+        change_directory(a,path);
     }
 }
 
@@ -2633,7 +2658,7 @@ static int ge_open(lua_State *L) {
     return 0;
 }
 
-// ge.shell(command): run a command, showing its output as Alt+; does.
+// ge.shell(command): run a command, showing its output as alt+; does.
 static int ge_shell(lua_State *L) {
     App *a=app_for(L);
     const char *command=luaL_checkstring(L,1);
@@ -2907,7 +2932,15 @@ static bool lua_popup_key(App *a, const char *token) {
     if (p->kind!=POPUP_LUA || !L) return false;
     int base=lua_gettop(L);
     lua_rawgeti(L,LUA_REGISTRYINDEX,p->ref);
-    if (raw_field(L,base+1,"keys")!=LUA_TTABLE || raw_field(L,base+2,token)!=LUA_TFUNCTION) {
+    if (raw_field(L,base+1,"keys")!=LUA_TTABLE) { lua_settop(L,base); return false; }
+    if (raw_field(L,base+2,token)!=LUA_TFUNCTION && strchr(token,'+')) {
+        char legacy[48];
+        SDL_strlcpy(legacy,token,sizeof legacy);
+        key_modifiers(legacy,true);
+        lua_pop(L,1);
+        raw_field(L,base+2,legacy);
+    }
+    if (!lua_isfunction(L,-1)) {
         lua_settop(L,base);
         return false;
     }
@@ -3398,7 +3431,7 @@ static bool ask_servers(App *a, Question question, bool quiet) {
     return false;
 }
 
-// Alt+j / Alt+k: the next or previous error or warning in this file, going round at the ends.
+// alt+j / alt+k: the next or previous error or warning in this file, going round at the ends.
 static void goto_problem(App *a, bool next) {
     Panel *p=panel(a);
     const FileDiagnostics *f=p->kind==PANEL_EDITOR ? p->diagnostics : NULL;

@@ -811,6 +811,7 @@ bool execute(Modal *m, Editor *e, Command cmd) {
         normalize(m,e);
         return true;
     }
+    if (cmd==LITERAL_TAB) return insert(e,"\t");
     if (cmd==TAB_CHAR) return insert(e,indent_unit);
     // Replacing text steps back over it instead of deleting more.
     if (cmd==ERASE && m->overwrite) { move(e,MOVE_LEFT,false); return true; }

@@ -60,7 +60,7 @@ typedef struct {
     char recording; /* the macro being recorded, or zero */
     char hint[128]; /* a quiet confirmation in the status bar */
     char *hover;    /* a language server's note on the name under the cursor, until the next key */
-    Completion completion; /* words offered while typing, after Ctrl+x */
+    Completion completion; /* words offered while typing, after ctrl+x */
     int caret_x, caret_y; /* where the focused file's cursor was last drawn */
     int caret_line;       /* its 0-based line, or -1 when this frame did not draw it */
     FileList clip;  /* files waiting to be pasted inside ge */

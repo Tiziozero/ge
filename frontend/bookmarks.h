@@ -2,7 +2,7 @@
 #include <stdbool.h>
 
 // Files marked for quick return, one list per project folder (the folder ge runs in).
-// The list grows as needed; Alt+Shift+1 to 9 reach the first nine.
+// The list grows as needed; alt+shift+1 to 9 reach the first nine.
 //
 // All projects share one text file in the user's app data folder (on Windows,
 // %APPDATA%\ge\bookmarks.txt), so nothing is written into the projects themselves:

@@ -15,5 +15,7 @@ void free_config(Keymap *map);
 // The same language servers, in the same order, with the same commands and languages.
 bool same_servers(const Keymap *a,const Keymap *b);
 // The command an action name stands for, or NONE.
+// Convert modifier prefixes in each chord, leaving literal keys case-sensitive.
+void key_modifiers(char *key, bool legacy);
 const char *command_name(Command cmd);
 Command command_named(const char *name);

@@ -865,7 +865,7 @@ static void draw_hover(View *v, int w, int h) {
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
-// The words Ctrl+x offers, in a card just below the word being typed, or above it when there is
+// The words ctrl+x offers, in a card just below the word being typed, or above it when there is
 // no room below. The part already typed shows in the accent color.
 static void ellipsized(View *v, int x, Rect row, int limit, const char *text, unsigned color);
 
@@ -1453,7 +1453,7 @@ void draw(View *v) {
         static const char *captions[]={
             [ENTRY_FILE_IDLE]="",[ENTRY_FILE_CREATE]="New file",[ENTRY_FOLDER_CREATE]="New folder",
             [ENTRY_FILE_RENAME]="Rename to",[ENTRY_FILE_DELETE]="",[ENTRY_FILTER]="Filter",
-            [ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder",
+            [ENTRY_CWD]="Working directory",[ENTRY_OPEN]="Open",[ENTRY_SAVE]="Save as",[ENTRY_MOVE]="Move to folder",
             [ENTRY_BOOKMARK_ADD]="Bookmark",[ENTRY_BOOKMARK_EDIT]="Change bookmark to", [ENTRY_LUA]="Lua", [ENTRY_COMMAND]=":"
         };
         const char *caption=captions[v->file_action];

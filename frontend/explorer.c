@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wchar.h>
 #else
-#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -221,6 +222,33 @@ char *absolute_path(const char *path) {
 #endif
     free(found);
     return full;
+}
+
+// Keep the path of an open document independent of later directory changes.
+char *document_path(const char *path) {
+#ifdef _WIN32
+    return absolute_path(path);
+#else
+    if (*path=='/') return SDL_strdup(path);
+    char *dir=SDL_GetCurrentDirectory(), *full=NULL;
+    if (dir) SDL_asprintf(&full,"%s%s",dir,path);
+    SDL_free(dir);
+    return full;
+#endif
+}
+
+bool set_working_directory(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide=(wchar_t *)SDL_iconv_string("UTF-16LE","UTF-8",path,strlen(path)+1);
+    if (!wide) return false;
+    int result=_wchdir(wide);
+    int why=errno;
+    SDL_free(wide);
+#else
+    int result=chdir(path);
+    int why=errno;
+#endif
+    return result==0 || SDL_SetError("%s",strerror(why));
 }
 
 // Opening the folder already shown refreshes it and keeps the selection.
@@ -960,7 +988,7 @@ bool start_new_window(void) {
     if (found) exe=SDL_strdup(found);
     free(found);
 #endif
-    if (!exe) return SDL_SetError("Could not find ge.exe.");
+    if (!exe) return SDL_SetError("Could not locate the running ge executable.");
     const char *args[]={exe,"--pick",NULL};
     SDL_Process *process=SDL_CreateProcess(args,false);
     SDL_free(exe);
