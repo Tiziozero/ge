@@ -1411,6 +1411,109 @@ int entry_at(const View *v,float x,float y) {
     bool shown=above>=0 && above/height<SDL_max(1,content.h/height);
     return shown && index<dir->count ? index : -1;
 }
+// Count wrapped rows first, then paint only the rows in the viewport.
+typedef struct {
+    View *v;
+    int x, y, cols, first, visible, row, caret_row;
+} ChatRows;
+
+static void chat_lines(ChatRows *r,const char *s,size_t cursor) {
+    View *v=r->v;
+    Document d={.bytes=(char *)s,.length=strlen(s)};
+    size_t pos=0;
+    for (;;) {
+        int col=0, y=r->y+(r->row-r->first)*v->height;
+        bool visible=r->row>=r->first && r->row<r->first+r->visible;
+        size_t from=pos;
+        int start=0;
+        while (pos<d.length && s[pos]!='\r' && s[pos]!='\n' && col<r->cols) {
+            if (pos==cursor) {
+                r->caret_row=r->row;
+                if (visible && v->chat.focused)
+                    fill(v,(Rect){r->x+col*v->cell,y,2,v->height},tint(v,THEME_ROSE));
+            }
+            if (s[pos]=='\t') {
+                if (visible) label(v,r->x+start*v->cell,y,s+from,pos-from,tint(v,THEME_TEXT));
+                col=(int)tab_stop(col);
+                start=col;
+                from=++pos;
+            } else {
+                pos=next_char(&d,pos);
+                col++;
+            }
+        }
+        if (visible) label(v,r->x+start*v->cell,y,s+from,pos-from,tint(v,THEME_TEXT));
+        bool end=pos==d.length || s[pos]=='\r' || s[pos]=='\n';
+        if (end && pos==cursor) {
+            r->caret_row=r->row;
+            if (visible && v->chat.focused)
+                fill(v,(Rect){r->x+SDL_min(col,r->cols)*v->cell,y,2,v->height},tint(v,THEME_ROSE));
+        }
+        r->row++;
+        if (pos==d.length) break;
+        if (end) pos=next_char(&d,pos);
+    }
+}
+
+static void transcript(ChatRows *r) {
+    View *v=r->v;
+    cJSON *msg;
+    cJSON_ArrayForEach(msg,v->chat.messages) {
+        const char *role=cJSON_GetStringValue(cJSON_GetObjectItem(msg,"role"));
+        const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(msg,"content"));
+        if (!role || !s) continue;
+        const ChatSettings *settings=&v->keys->chat;
+        bool user=!strcmp(role,"user");
+        const char *name=user ? settings->user : settings->name;
+        if (r->row>=r->first && r->row<r->first+r->visible)
+            label(v,r->x,r->y+(r->row-r->first)*v->height,name,strlen(name),
+                  tint(v,user ? settings->user_color : settings->name_color));
+        r->row++;
+        chat_lines(r,s,SIZE_MAX);
+        r->row++;
+    }
+}
+
+static void draw_chat(View *v) {
+    Chat *c=&v->chat;
+    Rect b=c->box;
+    int line=v->height, x=b.x+PAD, cols=SDL_max(1,(b.w-2*PAD-2)/v->cell);
+    clip_to(v,b);
+    fill(v,b,tint(v,THEME_BASE));
+    fill(v,(Rect){b.x,b.y,1,b.h},tint(v,c->focused?THEME_ROSE:THEME_OVERLAY));
+    const ChatSettings *settings=&v->keys->chat;
+    const char *status=c->thread ? (c->op==CHAT_SEND ? "Waiting for reply..." : "Updating...")
+                                 : (c->focused ? "Esc to editor" : "Alt+' to focus");
+    char title[160];
+    bool show=c->thread || settings->hints;
+    SDL_snprintf(title,sizeof title,"%s%s%s",settings->title,show ? "   /   " : "",show ? status : "");
+    label(v,x,b.y+6,title,strlen(title),tint(v,THEME_ROSE));
+    const char *draft=c->draft.doc.bytes ? c->draft.doc.bytes : "";
+    ChatRows prompt_rows={.v=v,.x=x,.cols=cols};
+    chat_lines(&prompt_rows,draft,c->draft.caret.cursor);
+    int rows=SDL_clamp(prompt_rows.row,1,SDL_max(1,b.h/(3*line)));
+    bool footer=settings->hints || *c->error;
+    int top=b.y+b.h-(rows+footer)*line-22;
+    fill(v,(Rect){b.x+6,top,b.w-12,rows*line+12},tint(v,THEME_OVERLAY));
+    prompt_rows.y=top+6;
+    prompt_rows.first=SDL_max(0,prompt_rows.caret_row-rows+1);
+    prompt_rows.visible=rows;
+    prompt_rows.row=0;
+    chat_lines(&prompt_rows,draft,c->draft.caret.cursor);
+    if (!*draft) label(v,x+4,top+6,settings->placeholder,strlen(settings->placeholder),tint(v,THEME_SUBTLE));
+    const char *hint=*c->error ? c->error : "Enter send   Shift+Enter newline";
+    if (footer) label(v,x,b.y+b.h-line-5,hint,strlen(hint),tint(v,*c->error?THEME_LOVE:THEME_SUBTLE));
+    ChatRows log={.v=v,.x=x,.cols=cols,.y=b.y+line+18};
+    transcript(&log);
+    log.visible=SDL_max(0,(top-log.y)/line);
+    int bottom=SDL_max(0,log.row-log.visible);
+    c->scroll=SDL_clamp(c->scroll,0,bottom);
+    log.first=bottom-c->scroll;
+    log.row=0;
+    transcript(&log);
+    SDL_SetRenderClipRect(v->renderer,NULL);
+}
+
 void draw(View *v) {
     int w,h;
     if (!SDL_GetCurrentRenderOutputSize(v->renderer,&w,&h) || w<100 || h<100) return;
@@ -1418,7 +1521,10 @@ void draw(View *v) {
     Page *current=&ws->pages[ws->active];
     Tab *t=&current->layout;
     v->caret_line=-1;
-    layout(t,(Rect){0,v->bar,w,SDL_max(1,h-2*v->bar)});
+    int width=v->keys->chat.width;
+    int dock=v->chat.open ? SDL_min(w/2,width ? width : SDL_clamp(w/3,340,560)) : 0;
+    v->chat.box=(Rect){w-dock,v->bar,dock,SDL_max(1,h-2*v->bar)};
+    layout(t,(Rect){0,v->bar,w-dock,v->chat.box.h});
     fill(v,(Rect){0,0,w,h},tint(v,THEME_BASE));
     backdrop_draw(&v->backdrop,v->renderer,w,h);
     draw_tabs(v,w);
@@ -1444,6 +1550,7 @@ void draw(View *v) {
         fill(v,(Rect){target.x,target.y,2,target.h},accent);
         fill(v,(Rect){target.x+target.w-2,target.y,2,target.h},accent);
     }
+    if (dock) draw_chat(v);
     soft_line(v,(Rect){0,h-v->bar,w,1});
     if (v->dragging>0 && v->dragging<t->count) {
         Rect divider=t->branches[v->dragging-1].divider;

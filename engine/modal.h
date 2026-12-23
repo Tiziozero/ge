@@ -98,6 +98,14 @@ typedef struct {
     char **markers;   /* root_markers: files that show a project uses this server; none means always */
     int arg_count, language_count, marker_count;
 } LspServer;
+
+typedef struct {
+    char name[96], user[96], title[96], placeholder[256];
+    ThemeRole name_color, user_color;
+    int width;
+    bool prefill, hints;
+} ChatSettings;
+
 typedef struct {
     Binding entries[1024];
     int count, font_size, resize_step;
@@ -110,6 +118,7 @@ typedef struct {
     int scrollback;        /* terminal lines kept after they scroll off the top */
     char font[1024];
     Theme theme;
+    ChatSettings chat;
     Wallpaper wallpaper;
     Syntax syntaxes[MAX_SYNTAXES];
     Word words[MAX_WORDS];

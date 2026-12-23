@@ -1,6 +1,7 @@
 #pragma once
 #include "shell.h"
 #include "terminal.h"
+#include "chat.h"
 #include "explorer.h"
 #include "search.h"
 #include "lsp.h"
@@ -39,6 +40,7 @@ typedef struct {
 } Dialog;
 
 typedef struct {
+    Chat chat;
     Workspace *workspace;
     SDL_Renderer *renderer;
     TTF_Font *font, *ui_font;

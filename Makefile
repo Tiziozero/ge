@@ -4,7 +4,7 @@ CC  := $(ZIG) cc -target x86_64-windows-gnu
 
 CFLAGS  := -std=c11 -g -O2 -MMD -MP -Iinclude -Ivendor/lua -Ivendor/vterm/include -Ivendor/cjson
 LDFLAGS := -Wl,--subsystem,windows
-LIBS    := -L. -lSDL3 -lSDL3_ttf -lshell32 -luser32
+LIBS    := -L. -lSDL3 -lSDL3_ttf -lshell32 -luser32 -lws2_32
 
 DIRS := engine frontend vendor/lua vendor/vterm/src vendor/cjson
 SRC  := $(foreach dir,$(DIRS),$(wildcard $(dir)/*.c))

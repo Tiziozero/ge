@@ -692,3 +692,19 @@ map("global", "normal", "Space,p", function()
         },
     }
 end)
+
+
+ge.set("chat", {
+    name = "Layla",
+    user = "Lily",
+    title = "Chat <3",
+
+    name_color = "iris",
+    user_color = "foam",
+
+    placeholder = "Hi, love~",
+    width = 400,
+
+    prefill = true,
+    hints = true,
+})

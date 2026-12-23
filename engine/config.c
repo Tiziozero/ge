@@ -133,6 +133,51 @@ static const char *string_arg(lua_State *L,int index) {
     return s;
 }
 
+static const char *const roles[]={
+    "base","surface","overlay","muted","subtle","text","love","gold",
+    "rose","pine","foam","iris","line","selection","divider",NULL
+};
+
+// Validate the whole table before changing a live dock.
+static void configure_chat(lua_State *L, ChatSettings *settings) {
+    ChatSettings next=*settings;
+    luaL_checktype(L,2,LUA_TTABLE);
+    lua_pushnil(L);
+    while (lua_next(L,2)) {
+        const char *field=string_arg(L,-2);
+        if (!strcmp(field,"width")) {
+            lua_Integer width=luaL_checkinteger(L,-1);
+            if (width!=0 && (width<200 || width>4096))
+                luaL_error(L,"chat.width must be 0 or 200..4096");
+            next.width=(int)width;
+        } else if (!strcmp(field,"prefill") || !strcmp(field,"hints")) {
+            luaL_checktype(L,-1,LUA_TBOOLEAN);
+            if (!strcmp(field,"prefill")) next.prefill=lua_toboolean(L,-1);
+            else next.hints=lua_toboolean(L,-1);
+        } else if (!strcmp(field,"name_color") || !strcmp(field,"user_color")) {
+            ThemeRole role=(ThemeRole)luaL_checkoption(L,-1,NULL,roles);
+            if (!strcmp(field,"name_color")) next.name_color=role;
+            else next.user_color=role;
+        } else {
+            char *dst=NULL;
+            size_t cap=sizeof next.name;
+            if (!strcmp(field,"name")) dst=next.name;
+            else if (!strcmp(field,"user")) dst=next.user;
+            else if (!strcmp(field,"title")) dst=next.title;
+            else if (!strcmp(field,"placeholder")) {
+                dst=next.placeholder;
+                cap=sizeof next.placeholder;
+            } else luaL_error(L,"unknown chat setting '%s'",field);
+            const char *value=string_arg(L,-1);
+            if (strlen(value)>=cap || strpbrk(value,"\r\n\t"))
+                luaL_error(L,"chat.%s must fit on one line under %d bytes",field,(int)cap);
+            strcpy(dst,value);
+        }
+        lua_pop(L,1);
+    }
+    *settings=next;
+}
+
 static int set_option(lua_State *L) {
     SettingsTarget *target=settings(L);
     Keymap *map=target->map;
@@ -142,7 +187,8 @@ static int set_option(lua_State *L) {
     bool old_borderless=map->borderless;
     char old_font[sizeof map->font];
     if (!strcmp(name,"font")) strcpy(old_font,map->font);
-    if (!strcmp(name,"theme")) {
+    if (!strcmp(name,"chat")) configure_chat(L,&map->chat);
+    else if (!strcmp(name,"theme")) {
         const char *theme=string_arg(L,2);
         if (!strcmp(theme,"rose-pine")) map->theme=rose_pine;
         else if (!strcmp(theme,"black-pink")) map->theme=black_pink;
@@ -200,10 +246,6 @@ static int set_option(lua_State *L) {
 }
 
 static int set_color(lua_State *L) {
-    static const char *const roles[]={
-        "base","surface","overlay","muted","subtle","text","love","gold",
-        "rose","pine","foam","iris","line","selection","divider",NULL
-    };
     int role=luaL_checkoption(L,1,NULL,roles);
     const char *hex=string_arg(L,2);
     luaL_argcheck(L,hex[0]=='#' && strlen(hex)==7 && strspn(hex+1,"0123456789abcdefABCDEF")==6,
@@ -609,6 +651,8 @@ bool load_config(Keymap *out,const char *source,size_t length,const char *base,c
         }
     ConfigLoad load={.map={.font_size=16,.resize_step=24,.tab_width=4,.theme=rose_pine,.scroll_margin=8,
                            .center_half_page=true,.auto_indent=true,.readline_words=readline,
+                           .chat={.name="Astra",.user="You",.title="Chat",.placeholder="Ask a question...",
+                                  .name_color=THEME_IRIS,.user_color=THEME_FOAM,.prefill=true,.hints=true},
                            .scrollback=10000},
                      .source=source,.base=base,.length=length,.api=api,.user=user};
     lua_State *L=luaL_newstate();

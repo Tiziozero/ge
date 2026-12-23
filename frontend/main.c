@@ -208,6 +208,7 @@ static bool next_event(App *a,SDL_Event *event) {
     for (;;) {
         Uint64 now=SDL_GetTicks();
         session_tick(a);
+        if (chat_poll(&a->view.chat)) a->redraw=true;
         bool waiting=events_waiting();
         if (!waiting) a->settled=now;
         // Terminals, searches and language servers are looked at between bursts of input,
@@ -226,6 +227,7 @@ static bool next_event(App *a,SDL_Event *event) {
         if (a->redraw) show(a);
         int wait=a->busy ? 16 : -1, slide=backdrop_wait(&a->view.backdrop);
         if (slide>=0 && (wait<0 || slide<wait)) wait=slide;
+        if (a->view.chat.thread && (wait<0 || wait>40)) wait=40;
         if (a->checkpoint && (wait<0 || wait>500)) wait=500;
         // Whatever wakes us starts a new burst of events.
         bool woken=wait<0 ? SDL_WaitEvent(event) : SDL_WaitEventTimeout(event,wait);
@@ -2356,6 +2358,18 @@ static void feed(App *a,const char *text,bool printable) {
 static void key(App *a, SDL_KeyboardEvent k) {
     bool ctrl=(k.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
     bool alt=(k.mod & SDL_KMOD_ALT)!=0;
+    View *v=&a->view;
+    if (alt && !ctrl && k.key==SDLK_APOSTROPHE) {
+        if (k.repeat || v->popup.kind || v->search.mode || v->file_action || v->shell.editing) return;
+        if (v->chat.focused) { v->chat.focused=false; return; }
+        completion_close(&v->completion);
+        Panel *p=panel(a);
+        size_t lo=0,hi=0;
+        if (a->map.chat.prefill && p->kind==PANEL_EDITOR) selection(&v->modal,&p->editor,&lo,&hi);
+        chat_focus(&v->chat,hi>lo ? p->editor.doc.bytes+lo : NULL,hi-lo);
+        return;
+    }
+    if (v->chat.focused) { chat_key(&v->chat,k); return; }
     const char *name=NULL;
     char letter[2]={0};
     switch (k.key) {
@@ -2416,6 +2430,9 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     v->notice[0]=v->hint[0]=0;
     completion_close(&v->completion);
     if (v->file_action || v->search.mode || v->popup.kind || a->pointer_button) return;
+    Rect b=v->chat.box;
+    v->chat.focused=v->chat.open && button.x>=b.x && button.y>=b.y && button.y<b.y+b.h;
+    if (v->chat.focused) return;
     SDL_Keymod mods=SDL_GetModState();
     char token[48];
     SDL_snprintf(token,sizeof token,"%s%s%sMouse%u",
@@ -2476,6 +2493,10 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     View *v=&a->view;
     if (v->file_action || v->search.mode || v->popup.kind) return;
     Tab *tab=&page(a)->layout;
+    if (v->chat.open && wheel.mouse_x>=v->chat.box.x) {
+        v->chat.scroll=SDL_max(0,v->chat.scroll+(int)(wheel.y*3));
+        return;
+    }
     int index=pane_at(tab,(int)wheel.mouse_x,(int)wheel.mouse_y);
     if (index<0) return;
     a->scroll+=wheel.y*3;
@@ -3729,7 +3750,10 @@ int main(int argc, char **argv) {
             key(&a,event.key);
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (!(SDL_GetModState() & SDL_KMOD_LALT)) feed(&a,event.text.text,true);
+            if (!(SDL_GetModState() & SDL_KMOD_LALT)) {
+                if (a.view.chat.focused) chat_input(&a.view.chat,event.text.text);
+                else feed(&a,event.text.text,true);
+            }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             SDL_free(a.view.hover);
@@ -3779,6 +3803,7 @@ int main(int argc, char **argv) {
         if (running) a.redraw=true;
     }
     search_reset(&a.view.search);
+    chat_destroy(&a.view.chat);
     while (a.parked) session_free(&a.parked);
     SDL_free(a.previous_json);
     popup_close(&a.view.popup);
