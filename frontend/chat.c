@@ -207,7 +207,6 @@ void chat_input(Chat *c,const char *text) {
 }
 
 void chat_focus(Chat *c,const char *selection,size_t length) {
-    c->open=c->focused=true;
     if (!c->draft.doc.bytes && !init_editor(&c->draft,"",0)) return;
     bool same=length && c->draft.doc.length>=length &&
               !memcmp(c->draft.doc.bytes,selection,length);
@@ -227,9 +226,7 @@ void chat_focus(Chat *c,const char *selection,size_t length) {
 void chat_key(Chat *c,SDL_KeyboardEvent k) {
     bool ctrl=(k.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
     Editor *e=&c->draft;
-    if (k.key==SDLK_ESCAPE || ((k.mod & SDL_KMOD_ALT) && k.key==SDLK_H)) c->focused=false;
-    else if (ctrl && k.key==SDLK_W) c->open=c->focused=false;
-    else if (k.key==SDLK_PAGEUP) c->scroll+=8;
+    if (k.key==SDLK_PAGEUP) c->scroll+=8;
     else if (k.key==SDLK_PAGEDOWN) c->scroll=SDL_max(0,c->scroll-8);
     else if (ctrl && k.key==SDLK_C) {
         cJSON *last=c->messages ? c->messages->child : NULL;

@@ -196,6 +196,14 @@ static bool events_waiting(void) {
 
 static void show(App *a) {
     a->redraw=false;
+    // Session restore can bring back a chat without an explicit shortcut.
+    if (!a->view.chat.draft.doc.bytes) {
+        Page *pg=page(a);
+        for (int i=0;i<pg->layout.count;i++) if (pg->panels[i].kind==PANEL_CHAT) {
+            chat_focus(&a->view.chat,NULL,0);
+            break;
+        }
+    }
     draw(&a->view);
     if (!a->checkpoint) a->checkpoint=SDL_GetTicks()+900;
 }
@@ -208,7 +216,7 @@ static bool next_event(App *a,SDL_Event *event) {
     for (;;) {
         Uint64 now=SDL_GetTicks();
         session_tick(a);
-        if (chat_poll(&a->view.chat)) a->redraw=true;
+        if (chat_poll(&a->view.chat)) { a->view.chat_revision++; a->redraw=true; }
         bool waiting=events_waiting();
         if (!waiting) a->settled=now;
         // Terminals, searches and language servers are looked at between bursts of input,
@@ -347,6 +355,7 @@ static void destroy_panel(Panel *p) {
     drop_diagnostics(p);
     forget_highlight(p);
     if (p->kind==PANEL_EXPLORER) clear_explorer(&p->explorer);
+    if (p->kind==PANEL_CHAT) transcript_free(&p->transcript);
     if (p->kind==PANEL_TERMINAL) terminal_close(p->terminal);
     if (p->kind==PANEL_IMAGE) SDL_DestroyTexture(p->image.texture);
     destroy_editor(&p->editor);
@@ -362,8 +371,14 @@ static void destroy_page(Page *p) {
 static void changed_focus(App *a, Panel *old) {
     Panel *next=panel(a);
     if (old==next) return;
+    if (next->kind==PANEL_CHAT && old->kind!=PANEL_CHAT) {
+        Page *pg=page(a);
+        for (int i=0;i<pg->layout.count;i++)
+            if (&pg->panels[i]==old) next->transcript.origin=old->id;
+    }
     // A pane left behind goes back to its resting mode, as files return to Normal:
     // a terminal to typing, an explorer without its Visual range.
+    if (old->kind==PANEL_CHAT) old->transcript.browsing=false;
     if (old->kind==PANEL_TERMINAL) terminal_browse(old->terminal,false);
     if (old->kind==PANEL_EXPLORER) old->explorer.range=0;
     old->editor.joining=false;
@@ -1471,6 +1486,7 @@ static Scope input_scope(const View *v,PanelKind kind) {
     switch (kind) {
     case PANEL_EXPLORER: return S_EXPLORER;
     case PANEL_IMAGE: return S_IMAGE;
+    case PANEL_CHAT: return S_GLOBAL;
     case PANEL_TERMINAL: return S_TERMINAL;
     default: return S_FILE;
     }
@@ -1760,6 +1776,10 @@ static void dispatch_key(App *a, const char *name, bool printable) {
     Modal *m=&a->view.modal;
     Scope scope=input_scope(&a->view,old->kind);
     Mode mode=input_mode(&a->view,scope,old);
+    // Reuse the terminal's scrollback bindings, including user remaps and sequences.
+    // act() still dispatches on the actual panel kind.
+    if (scope==S_GLOBAL && old->kind==PANEL_CHAT && old->transcript.browsing)
+        scope=S_TERMINAL;
     const char *token=printable && !strcmp(name," ") ? "Space" :
                       printable && !strcmp(name,",") ? "Comma" : name;
     // ASTRA-6.2: literal search text takes priority over modal popup bindings.
@@ -1868,6 +1888,62 @@ static void dispatch(App *a, const char *name, bool printable) {
     else completion_narrow(c,&p->editor.doc,p->editor.caret.cursor);
 }
 
+static bool browse_chat(App *a,Panel *p,Command cmd,const char *key,bool printable) {
+    Transcript *t=&p->transcript;
+    Modal *m=&t->modal;
+    Editor *e=&p->editor;
+    if (printable && key[0]>='0' && key[0]<='9' && !key[1] &&
+        (cmd==NONE || (m->count && cmd==START))) {
+        m->count=SDL_min(9999u,m->count*10+(unsigned)(key[0]-'0'));
+        return true;
+    }
+    if (cmd==ESCAPE || (cmd>=ENTER_INSERT && cmd<=END_INSERT)) {
+        if (cmd!=ESCAPE || m->mode==NORMAL) {
+            t->browsing=false;
+            a->view.chat.scroll=0;
+        }
+        *m=(Modal){0};
+        return true;
+    }
+    if (cmd==YANK || cmd==YANK_LINE || cmd==COPY_OS || cmd==CUT_OS) {
+        size_t lo,hi;
+        selection(m,e,&lo,&hi);
+        bool whole=m->mode!=VISUAL || cmd==YANK_LINE;
+        if (whole) {
+            lo=line_start(&e->doc,lo);
+            size_t last=hi>lo ? previous(&e->doc,hi) : e->caret.cursor;
+            hi=line_end(&e->doc,last);
+            if (m->mode==NORMAL) {
+                for (unsigned n=1;n<m->count && hi<e->doc.length;n++)
+                    hi=line_end(&e->doc,next_char(&e->doc,hi));
+            }
+        }
+        char *clip=SDL_strndup(e->doc.bytes+lo,hi-lo);
+        if (clip && set_register(e,clip,whole) && SDL_SetClipboardText(clip))
+            SDL_strlcpy(a->view.hint,"Copied",sizeof a->view.hint);
+        else error(a,"Could not copy chat text.");
+        SDL_free(clip);
+        *m=(Modal){0};
+        return true;
+    }
+    if ((cmd>=MOVE_LEFT && cmd<=WORD_END) || (cmd>=FIRST_LINE && cmd<=SCREEN_BOTTOM) ||
+        cmd==SELECT_CHAR || cmd==SELECT_LINE || cmd==LINE_TEXT ||
+        (cmd>=WORD_LEFT && cmd<=SMART_HOME) || cmd==HALF_UP || cmd==HALF_DOWN || cmd==CENTER_VIEW) {
+        transcript_move(t,e,cmd);
+        return true;
+    }
+    unsigned count=m->count ? m->count : 1;
+    m->count=0;
+    if (cmd==FIND_NEXT || cmd==FIND_PREV) {
+        while (count--) if (!*e->query || !find_match(e,e->query,(cmd==FIND_PREV)!=e->backward,false)) {
+            SDL_strlcpy(a->view.hint,"No match",sizeof a->view.hint);
+            break;
+        }
+        return true;
+    }
+    return cmd<COMMAND_LINE || cmd==PASTE || cmd==TERM_ENTER;
+}
+
 // Carry out a command, as a key bound to it would. Lua's ge.run comes here too.
 static void act(App *a, Command cmd, const char *name, bool printable) {
     Panel *old=panel(a);
@@ -1883,7 +1959,7 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     if (cmd==COMMAND_PALETTE) {
         a->interface_key=true;
         if (s->mode==COMMAND_PALETTE) search_reset(s);
-        else if (scope==S_FILE || scope==S_TERMINAL || scope==S_IMAGE || scope==S_EXPLORER) {
+        else if (scope==S_FILE || scope==S_TERMINAL || scope==S_IMAGE || scope==S_EXPLORER || old->kind==PANEL_CHAT) {
             s->mode=COMMAND_PALETTE;
             s->origin=e->caret;
             s->palette_map=&a->map;
@@ -1944,6 +2020,8 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
         else error(a,SDL_GetError());
         return;
     }
+    if (old->kind==PANEL_CHAT && old->transcript.browsing &&
+        browse_chat(a,old,cmd,name,printable)) return;
     if (scope==S_FILE && (cmd==COPY_OS || cmd==CUT_OS)) { copy_editor(a,cmd==CUT_OS); return; }
     if (scope==S_TERMINAL && old->terminal->browsing && cmd!=PASTE) {
         // Scrollback: digits give a count, as in Normal mode, and letters never reach the shell.
@@ -2080,7 +2158,8 @@ static void act(App *a, Command cmd, const char *name, bool printable) {
     }
     // A terminal's Normal mode can search its text; other file-only commands stop here.
     bool terminal_find=scope==S_TERMINAL && old->terminal->browsing && cmd==FIND_TEXT;
-    if (scope!=S_FILE && !terminal_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
+    bool chat_find=old->kind==PANEL_CHAT && old->transcript.browsing && cmd==FIND_TEXT;
+    if (scope!=S_FILE && !terminal_find && !chat_find && (cmd<COMMAND_LINE || cmd==SAVE_FILE || cmd==SAVE_AS || cmd==PASTE ||
         (cmd>=HALF_DOWN && cmd<=FIND_PREV))) return;
     if (cmd==NONE && printable && m->mode==INSERT) {
         if (!type_insert_text(e,name,syntax_for(&a->map,old->path),a->map.auto_indent,m->overwrite)) error(a,"Out of memory.");
@@ -2355,21 +2434,121 @@ static void feed(App *a,const char *text,bool printable) {
     perform(a,text,printable);
 }
 
+// Each tab has at most one chat pane. Only the transcript, draft and worker
+// are shared, so moving or closing a pane never invalidates a pending request.
+static void toggle_chat_focus(App *a) {
+    Page *pg=page(a);
+    Tab *t=&pg->layout;
+    Panel *old=panel(a);
+    if (old->kind==PANEL_CHAT) {
+        if (t->count==1) return;
+        int target=(t->focus+1)%t->count;
+        for (int i=0;i<t->count;i++)
+            if (pg->panels[i].id==old->transcript.origin) target=i;
+        t->focus=target;
+        changed_focus(a,old);
+        return;
+    }
+    size_t lo=0,hi=0;
+    if (a->map.chat.prefill && old->kind==PANEL_EDITOR)
+        selection(&a->view.modal,&old->editor,&lo,&hi);
+    int found=-1;
+    for (int i=0;i<t->count;i++)
+        if (pg->panels[i].kind==PANEL_CHAT) { found=i; break; }
+    if (found>=0) {
+        t->focus=found;
+        changed_focus(a,old);
+    } else {
+        Rect box=t->boxes[t->focus];
+        if (!split_pane(a,SPLIT_RIGHT)) return;
+        panel(a)->kind=PANEL_CHAT;
+        panel(a)->transcript.origin=old->id;
+        // Only seed the new branch. Normal layout owns its ratio thereafter.
+        int width=a->map.chat.width;
+        if (!width) width=SDL_clamp(box.w/3,340,560);
+        int branch=t->count-2;
+        t->branches[branch].area=box;
+        drag_divider(t,branch,box.w-1-SDL_min(width,box.w/2));
+    }
+    chat_focus(&a->view.chat,hi>lo ? old->editor.doc.bytes+lo : NULL,hi-lo);
+}
+
+static bool chat_typing(App *a) {
+    return panel(a)->kind==PANEL_CHAT && !panel(a)->transcript.browsing && input_scope(&a->view,PANEL_CHAT)==S_GLOBAL;
+}
+
+static void pane_normal(App *a) {
+    Panel *p=panel(a);
+    View *v=&a->view;
+    if (v->popup.kind) return;
+    if (v->search.mode) act(a,ESCAPE,"Escape",false);
+    if (v->file_action) filename_key(a,NULL,ESCAPE);
+    if (v->shell.editing) shell_input(&v->shell,NULL,ESCAPE);
+    completion_close(&v->completion);
+    v->sequence[0]=0;
+    a->macro_wait=NONE;
+    if (p->kind==PANEL_EDITOR && v->modal.mode==INSERT) {
+        v->modal.seeking=NONE;
+        execute(&v->modal,&p->editor,ESCAPE);
+    }
+    v->modal=(Modal){0};
+    switch (p->kind) {
+    case PANEL_TERMINAL:
+        if (!p->terminal->browsing) terminal_browse(p->terminal,true);
+        p->terminal->selected=false;
+        break;
+    case PANEL_EXPLORER:
+        p->explorer.range=0;
+        break;
+    case PANEL_CHAT: {
+        Transcript *t=&p->transcript;
+        if (!transcript_update(t,&p->editor,v->chat.messages,&a->map.chat,v->chat_revision)) {
+            error(a,"Cannot load chat text.");
+            return;
+        }
+        if (!t->browsing) {
+            size_t start=p->editor.doc.length;
+            if (v->chat.scroll && t->rows)
+                start=t->starts[SDL_min(t->rows-1,t->first+t->visible/2)];
+            p->editor.caret.cursor=start;
+        }
+        t->modal=(Modal){0};
+        normalize(&t->modal,&p->editor);
+        t->browsing=true;
+        break;
+    }
+    case PANEL_EDITOR: case PANEL_IMAGE: break;
+    }
+}
+
 static void key(App *a, SDL_KeyboardEvent k) {
     bool ctrl=(k.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
     bool alt=(k.mod & SDL_KMOD_ALT)!=0;
     View *v=&a->view;
-    if (alt && !ctrl && k.key==SDLK_APOSTROPHE) {
-        if (k.repeat || v->popup.kind || v->search.mode || v->file_action || v->shell.editing) return;
-        if (v->chat.focused) { v->chat.focused=false; return; }
-        completion_close(&v->completion);
-        Panel *p=panel(a);
-        size_t lo=0,hi=0;
-        if (a->map.chat.prefill && p->kind==PANEL_EDITOR) selection(&v->modal,&p->editor,&lo,&hi);
-        chat_focus(&v->chat,hi>lo ? p->editor.doc.bytes+lo : NULL,hi-lo);
+    if (alt && !ctrl && (k.mod & SDL_KMOD_SHIFT) && k.key==SDLK_N) {
+        if (!k.repeat) pane_normal(a);
         return;
     }
-    if (v->chat.focused) { chat_key(&v->chat,k); return; }
+    if (alt && !ctrl && (k.mod & SDL_KMOD_SHIFT) && k.key==SDLK_V && chat_typing(a)) {
+        if (!k.repeat) {
+            pane_normal(a);
+            if (panel(a)->transcript.browsing) act(a,SELECT_CHAR,"alt+shift+v",false);
+        }
+        return;
+    }
+    if (alt && !ctrl && k.key==SDLK_APOSTROPHE) {
+        if (k.repeat || v->popup.kind || v->search.mode || v->file_action || v->shell.editing) return;
+        toggle_chat_focus(a);
+        return;
+    }
+    if (panel(a)->kind==PANEL_CHAT && input_scope(v,PANEL_CHAT)==S_GLOBAL) {
+        if (ctrl && k.key==SDLK_C && panel(a)->transcript.browsing) {
+            if (!k.repeat) act(a,COPY_OS,"ctrl+c",false);
+            return;
+        }
+        if (k.key==SDLK_ESCAPE && !panel(a)->transcript.browsing) { if (!k.repeat) toggle_chat_focus(a); return; }
+        if (ctrl && k.key==SDLK_W) { if (!k.repeat) close_focused(a); return; }
+    }
     const char *name=NULL;
     char letter[2]={0};
     switch (k.key) {
@@ -2412,6 +2591,17 @@ static void key(App *a, SDL_KeyboardEvent k) {
     char token[48];
     SDL_snprintf(token,sizeof token,"%s%s%s%s",ctrl ? "ctrl+" : "",alt ? "alt+" : "",
                  (k.mod & SDL_KMOD_SHIFT) ? "shift+" : "",name);
+    if (chat_typing(a)) {
+        Command cmd=lookup(&a->map,S_GLOBAL,INSERT,token);
+        if (cmd==NONE || cmd==COPY_OS || cmd==PASTE) {
+            if (cmd==COPY_OS || cmd==PASTE) {
+                k.key=cmd==COPY_OS ? SDLK_C : SDLK_V;
+                k.mod|=SDL_KMOD_CTRL;
+            }
+            chat_key(&v->chat,k);
+            return;
+        }
+    }
     if (ctrl && k.repeat) {
         Scope scope=input_scope(&a->view,panel(a)->kind);
         Command repeat=lookup(&a->map,scope,input_mode(&a->view,scope,panel(a)),token);
@@ -2430,9 +2620,6 @@ static void mouse_press(App *a,SDL_MouseButtonEvent button) {
     v->notice[0]=v->hint[0]=0;
     completion_close(&v->completion);
     if (v->file_action || v->search.mode || v->popup.kind || a->pointer_button) return;
-    Rect b=v->chat.box;
-    v->chat.focused=v->chat.open && button.x>=b.x && button.y>=b.y && button.y<b.y+b.h;
-    if (v->chat.focused) return;
     SDL_Keymod mods=SDL_GetModState();
     char token[48];
     SDL_snprintf(token,sizeof token,"%s%s%sMouse%u",
@@ -2493,10 +2680,6 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
     View *v=&a->view;
     if (v->file_action || v->search.mode || v->popup.kind) return;
     Tab *tab=&page(a)->layout;
-    if (v->chat.open && wheel.mouse_x>=v->chat.box.x) {
-        v->chat.scroll=SDL_max(0,v->chat.scroll+(int)(wheel.y*3));
-        return;
-    }
     int index=pane_at(tab,(int)wheel.mouse_x,(int)wheel.mouse_y);
     if (index<0) return;
     a->scroll+=wheel.y*3;
@@ -2512,7 +2695,15 @@ static void mouse_wheel(App *a,SDL_MouseWheelEvent wheel) {
         int rows=explorer_rows(v,tab->boxes[index]), last=SDL_max(0,x->count-rows);
         x->top=SDL_clamp(x->top-lines,0,last);
         if (x->count) x->selected=SDL_clamp(line_in_view(x->selected,x->top,rows,margin,last),0,x->count-1);
-    } else if (item->kind==PANEL_IMAGE) item->image.pan_y-=lines*16;
+    } else if (item->kind==PANEL_CHAT) {
+        Transcript *t=&item->transcript;
+        if (t->browsing) {
+            t->modal.count=(unsigned)SDL_abs(lines);
+            transcript_move(t,&item->editor,lines>0 ? MOVE_UP : MOVE_DOWN);
+            t->first=SDL_max(0,t->first-lines);
+        } else v->chat.scroll=SDL_max(0,v->chat.scroll+lines);
+    }
+    else if (item->kind==PANEL_IMAGE) item->image.pan_y-=lines*16;
     else if (item->kind==PANEL_TERMINAL) terminal_wheel(item->terminal,lines,margin);
     else if (item->kind==PANEL_EDITOR) {
         scroll_view(&item->editor,-lines,visible_rows(v,tab->boxes[index]),margin);
@@ -3751,7 +3942,7 @@ int main(int argc, char **argv) {
             break;
         case SDL_EVENT_TEXT_INPUT:
             if (!(SDL_GetModState() & SDL_KMOD_LALT)) {
-                if (a.view.chat.focused) chat_input(&a.view.chat,event.text.text);
+                if (chat_typing(&a)) chat_input(&a.view.chat,event.text.text);
                 else feed(&a,event.text.text,true);
             }
             break;

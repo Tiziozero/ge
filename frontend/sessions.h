@@ -125,7 +125,7 @@ static bool session_layout(cJSON *j,Workspace *ws) {
         for (int k=0;k<t->count;k++) {
             cJSON *pane=cJSON_GetArrayItem(panes,k);
             int kind=snum(pane,"kind",-1);
-            if (kind<PANEL_EDITOR || kind>PANEL_IMAGE ||
+            if (kind<PANEL_EDITOR || kind>PANEL_CHAT ||
                 !cJSON_IsString(cJSON_GetObjectItemCaseSensitive(pane,"path"))) return false;
         }
         t->focus=SDL_clamp(snum(v,"focus",0),0,t->count-1); t->root=snum(v,"root",-1);
@@ -228,6 +228,11 @@ static float session_float(cJSON *v,const char *key) {
 static bool restore_panel(App *a,Panel *p,cJSON *v,const char *root) {
     const char *path=sstr(v,"path");
     int kind=snum(v,"kind",-1);
+    if (kind==PANEL_CHAT) {
+        if (!start_panel(p,NONE,NULL)) return false;
+        p->kind=PANEL_CHAT;
+        return true;
+    }
     if (kind==PANEL_TERMINAL)
         return start_panel(p,TERMINAL,*path ? path : root);
     if (kind==PANEL_EXPLORER) {

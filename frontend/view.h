@@ -2,6 +2,7 @@
 #include "shell.h"
 #include "terminal.h"
 #include "chat.h"
+#include "transcript.h"
 #include "explorer.h"
 #include "search.h"
 #include "lsp.h"
@@ -13,7 +14,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
-typedef enum { PANEL_EDITOR, PANEL_EXPLORER, PANEL_TERMINAL, PANEL_IMAGE } PanelKind;
+typedef enum { PANEL_EDITOR, PANEL_EXPLORER, PANEL_TERMINAL, PANEL_IMAGE, PANEL_CHAT } PanelKind;
 typedef struct {
     SDL_Texture *texture;
     float scale, pan_x, pan_y; /* zero scale fits the available pane */
@@ -28,7 +29,7 @@ typedef struct {
     u64 diagnostics_key; /* which versions of the servers' lists that copy was made from */
     Highlight *highlight; /* where highlighting and line numbers stood at points down the file */
     Editor editor;
-    union { Explorer explorer; Terminal *terminal; ImageView image; };
+    union { Explorer explorer; Terminal *terminal; ImageView image; Transcript transcript; };
 } Panel;
 typedef struct { Tab layout; Panel panels[MAX_PANES]; } Page;
 typedef struct { Page pages[MAX_TABS]; int active, count; } Workspace;
@@ -41,6 +42,7 @@ typedef struct {
 
 typedef struct {
     Chat chat;
+    unsigned chat_revision;
     Workspace *workspace;
     SDL_Renderer *renderer;
     TTF_Font *font, *ui_font;

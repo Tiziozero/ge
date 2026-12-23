@@ -5,8 +5,7 @@
 
 typedef enum { CHAT_LOAD, CHAT_SEND, CHAT_CLEAR } ChatOperation;
 typedef struct {
-    bool open, focused, submit_after_load;
-    Rect box;
+    bool submit_after_load;
     Editor draft;
     cJSON *messages;
     int scroll;

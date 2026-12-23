@@ -1144,7 +1144,8 @@ int tab_at(const View *v, float x, float y) {
     return -1;
 }
 
-static const char *panel_name(Panel *panel) {
+static const char *panel_name(View *v,Panel *panel) {
+    if (panel->kind==PANEL_CHAT) return v->keys->chat.title;
     if (panel->kind==PANEL_TERMINAL) return "Terminal";
     if (panel->kind==PANEL_EXPLORER) return base_name(panel->explorer.dir);
     const char *name=panel->path ? panel->path : "Untitled";
@@ -1156,7 +1157,7 @@ static const char *panel_name(Panel *panel) {
 // Just the name, centred, with a dot while there are unsaved changes.
 static void draw_title(View *v, Panel *panel, Rect row, bool active) {
     TTF_Font *font=ui_font(v);
-    const char *name=panel_name(panel);
+    const char *name=panel_name(v,panel);
     bool dirty=panel->kind==PANEL_EDITOR && panel->editor.doc.dirty;
     int room=row.w-2*PANE_PAD-(dirty ? 14 : 0);
     int width=SDL_min(text_width(v,font,name),room);
@@ -1179,7 +1180,7 @@ static void draw_tabs(View *v, int w) {
         Page *page=&ws->pages[i];
         for (int j=0;j<page->layout.count;j++)
             if (page->panels[j].kind==PANEL_EDITOR && page->panels[j].editor.doc.dirty) dirty[i]=true;
-        names[i]=panel_name(&page->panels[page->layout.focus]);
+        names[i]=panel_name(v,&page->panels[page->layout.focus]);
         preferred[i]=SDL_clamp(text_width(v,font,names[i])+40+(dirty[i] ? 14 : 0),84,210)-min_width;
         total+=preferred[i];
     }
@@ -1218,6 +1219,7 @@ Mode pane_mode(const View *v, const Panel *p) {
         return !t->browsing ? INSERT : !t->selected ? NORMAL : t->whole ? LINES : VISUAL;
     }
     case PANEL_EXPLORER: return p->explorer.range ? VISUAL : NORMAL;
+    case PANEL_CHAT: return p->transcript.browsing ? p->transcript.modal.mode : INSERT;
     case PANEL_IMAGE: return NORMAL;
     default: return v->modal.mode;
     }
@@ -1226,6 +1228,7 @@ Mode pane_mode(const View *v, const Panel *p) {
 static void draw_status(View *v, Panel *panel, int w, int h) {
     const char *modes[]={"Normal","Insert","Visual","Visual Line"};
     Modal *m=&v->modal;
+    if (panel->kind==PANEL_CHAT && panel->transcript.browsing) m=&panel->transcript.modal;
     Mode shown=pane_mode(v,panel);
     const char *mode=modes[shown];
     if (m->seeking) mode=m->seeking==REPLACE_CHAR ? "Replace Char" : "Character";
@@ -1415,6 +1418,7 @@ int entry_at(const View *v,float x,float y) {
 typedef struct {
     View *v;
     int x, y, cols, first, visible, row, caret_row;
+    bool active;
 } ChatRows;
 
 static void chat_lines(ChatRows *r,const char *s,size_t cursor) {
@@ -1429,7 +1433,7 @@ static void chat_lines(ChatRows *r,const char *s,size_t cursor) {
         while (pos<d.length && s[pos]!='\r' && s[pos]!='\n' && col<r->cols) {
             if (pos==cursor) {
                 r->caret_row=r->row;
-                if (visible && v->chat.focused)
+                if (visible && r->active)
                     fill(v,(Rect){r->x+col*v->cell,y,2,v->height},tint(v,THEME_ROSE));
             }
             if (s[pos]=='\t') {
@@ -1446,7 +1450,7 @@ static void chat_lines(ChatRows *r,const char *s,size_t cursor) {
         bool end=pos==d.length || s[pos]=='\r' || s[pos]=='\n';
         if (end && pos==cursor) {
             r->caret_row=r->row;
-            if (visible && v->chat.focused)
+            if (visible && r->active)
                 fill(v,(Rect){r->x+SDL_min(col,r->cols)*v->cell,y,2,v->height},tint(v,THEME_ROSE));
         }
         r->row++;
@@ -1455,44 +1459,62 @@ static void chat_lines(ChatRows *r,const char *s,size_t cursor) {
     }
 }
 
-static void transcript(ChatRows *r) {
-    View *v=r->v;
-    cJSON *msg;
-    cJSON_ArrayForEach(msg,v->chat.messages) {
-        const char *role=cJSON_GetStringValue(cJSON_GetObjectItem(msg,"role"));
-        const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(msg,"content"));
-        if (!role || !s) continue;
-        const ChatSettings *settings=&v->keys->chat;
-        bool user=!strcmp(role,"user");
-        const char *name=user ? settings->user : settings->name;
-        if (r->row>=r->first && r->row<r->first+r->visible)
-            label(v,r->x,r->y+(r->row-r->first)*v->height,name,strlen(name),
-                  tint(v,user ? settings->user_color : settings->name_color));
-        r->row++;
-        chat_lines(r,s,SIZE_MAX);
-        r->row++;
+static void draw_transcript(View *v,Panel *p,int x,int y,int cols,int visible,bool active) {
+    Transcript *t=&p->transcript;
+    Editor *e=&p->editor;
+    Document *d=&e->doc;
+    if (!transcript_update(t,e,v->chat.messages,&v->keys->chat,v->chat_revision) ||
+        !transcript_wrap(t,d,cols,v->keys->tab_width)) return;
+    t->visible=visible;
+    int bottom=SDL_max(0,t->rows-visible);
+    bool browse=active && t->browsing;
+    size_t lo=0,hi=0,cursor=e->caret.cursor;
+    if (browse) {
+        int row=transcript_row(t,cursor);
+        t->first=reveal_line(t->first,row,visible,0,bottom);
+        selection(&t->modal,e,&lo,&hi);
+        const char *query=v->search.mode==FIND_TEXT ? v->search.query : e->query;
+        if (lo==hi && *query && !strncmp(d->bytes+cursor,query,strlen(query))) {
+            lo=cursor;
+            hi=lo+strlen(query);
+        }
+        v->chat.scroll=bottom-t->first;
+    } else {
+        v->chat.scroll=SDL_clamp(v->chat.scroll,0,bottom);
+        t->first=bottom-v->chat.scroll;
     }
+    text_cache_batch(v->text);
+    for (int row=t->first;row<t->rows && row<t->first+visible;row++,y+=v->height) {
+        size_t at=t->starts[row],end=row+1<t->rows ? t->starts[row+1] : d->length;
+        int col=0;
+        while (at<end && d->bytes[at]!='\n' && d->bytes[at]!='\r') {
+            int next=d->bytes[at]=='\t' ? (int)tab_stop(col) : col+1;
+            int left=x+col*v->cell;
+            bool caret=browse && cursor==at;
+            if (caret || (at>=lo && at<hi))
+                fill(v,(Rect){left,y,(next-col)*v->cell,v->height},tint(v,caret ? THEME_ROSE : THEME_SELECTION));
+            size_t after=next_char(d,at);
+            if (d->bytes[at]!='\t') label(v,left,y,d->bytes+at,after-at,tint(v,caret ? THEME_BASE : (ThemeRole)t->style[at]));
+            at=after;
+            col=next;
+        }
+        if (browse && cursor==at && (at==d->length || at<end))
+            fill(v,(Rect){x+col*v->cell,y,v->cell,v->height},tint(v,THEME_ROSE));
+    }
+    text_cache_flush(v->text,v->renderer);
 }
 
-static void draw_chat(View *v) {
+static void draw_chat(View *v,Panel *p,Rect b,bool active) {
+    bool browse=active && p->transcript.browsing;
     Chat *c=&v->chat;
-    Rect b=c->box;
+    const ChatSettings *settings=&v->keys->chat;
     int line=v->height, x=b.x+PAD, cols=SDL_max(1,(b.w-2*PAD-2)/v->cell);
     clip_to(v,b);
-    fill(v,b,tint(v,THEME_BASE));
-    fill(v,(Rect){b.x,b.y,1,b.h},tint(v,c->focused?THEME_ROSE:THEME_OVERLAY));
-    const ChatSettings *settings=&v->keys->chat;
-    const char *status=c->thread ? (c->op==CHAT_SEND ? "Waiting for reply..." : "Updating...")
-                                 : (c->focused ? "Esc to editor" : "Alt+' to focus");
-    char title[160];
-    bool show=c->thread || settings->hints;
-    SDL_snprintf(title,sizeof title,"%s%s%s",settings->title,show ? "   /   " : "",show ? status : "");
-    label(v,x,b.y+6,title,strlen(title),tint(v,THEME_ROSE));
     const char *draft=c->draft.doc.bytes ? c->draft.doc.bytes : "";
-    ChatRows prompt_rows={.v=v,.x=x,.cols=cols};
+    ChatRows prompt_rows={.v=v,.x=x,.cols=cols,.active=active && !browse};
     chat_lines(&prompt_rows,draft,c->draft.caret.cursor);
     int rows=SDL_clamp(prompt_rows.row,1,SDL_max(1,b.h/(3*line)));
-    bool footer=settings->hints || *c->error;
+    bool footer=(settings->hints || *c->error || c->thread) && b.h>=2*line+22;
     int top=b.y+b.h-(rows+footer)*line-22;
     fill(v,(Rect){b.x+6,top,b.w-12,rows*line+12},tint(v,THEME_OVERLAY));
     prompt_rows.y=top+6;
@@ -1501,16 +1523,14 @@ static void draw_chat(View *v) {
     prompt_rows.row=0;
     chat_lines(&prompt_rows,draft,c->draft.caret.cursor);
     if (!*draft) label(v,x+4,top+6,settings->placeholder,strlen(settings->placeholder),tint(v,THEME_SUBTLE));
-    const char *hint=*c->error ? c->error : "Enter send   Shift+Enter newline";
+    const char *hint=*c->error ? c->error :
+                     c->thread ? (c->op==CHAT_SEND ? "Waiting for reply..." : "Updating...") :
+                     browse && p->transcript.revision!=v->chat_revision ? "Updated   i to return" :
+                     browse ? "v select   y copy   i type" :
+                     active ? "Enter send   Shift+Enter newline" : "Alt+' to focus";
     if (footer) label(v,x,b.y+b.h-line-5,hint,strlen(hint),tint(v,*c->error?THEME_LOVE:THEME_SUBTLE));
-    ChatRows log={.v=v,.x=x,.cols=cols,.y=b.y+line+18};
-    transcript(&log);
-    log.visible=SDL_max(0,(top-log.y)/line);
-    int bottom=SDL_max(0,log.row-log.visible);
-    c->scroll=SDL_clamp(c->scroll,0,bottom);
-    log.first=bottom-c->scroll;
-    log.row=0;
-    transcript(&log);
+    int visible=SDL_max(0,(top-b.y-8)/line);
+    if (visible) draw_transcript(v,p,x,b.y+8,cols,visible,active);
     SDL_SetRenderClipRect(v->renderer,NULL);
 }
 
@@ -1521,10 +1541,7 @@ void draw(View *v) {
     Page *current=&ws->pages[ws->active];
     Tab *t=&current->layout;
     v->caret_line=-1;
-    int width=v->keys->chat.width;
-    int dock=v->chat.open ? SDL_min(w/2,width ? width : SDL_clamp(w/3,340,560)) : 0;
-    v->chat.box=(Rect){w-dock,v->bar,dock,SDL_max(1,h-2*v->bar)};
-    layout(t,(Rect){0,v->bar,w-dock,v->chat.box.h});
+    layout(t,(Rect){0,v->bar,w,SDL_max(1,h-2*v->bar)});
     fill(v,(Rect){0,0,w,h},tint(v,THEME_BASE));
     backdrop_draw(&v->backdrop,v->renderer,w,h);
     draw_tabs(v,w);
@@ -1539,7 +1556,11 @@ void draw(View *v) {
         }
         if (item->kind==PANEL_EDITOR) draw_pane(v,item,box,i==t->focus);
         else if (item->kind==PANEL_IMAGE) draw_image(v,&item->image,box);
-        else draw_tool(v,item,box,i==t->focus);
+        else if (item->kind==PANEL_CHAT) {
+            box.y+=heading;
+            box.h-=heading;
+            draw_chat(v,item,box,i==t->focus);
+        } else draw_tool(v,item,box,i==t->focus);
     }
     for (int i=0;i<t->count-1;i++) soft_line(v,t->branches[i].divider);
     if (v->moving && v->drop>0 && v->drop<=t->count) {
@@ -1550,7 +1571,6 @@ void draw(View *v) {
         fill(v,(Rect){target.x,target.y,2,target.h},accent);
         fill(v,(Rect){target.x+target.w-2,target.y,2,target.h},accent);
     }
-    if (dock) draw_chat(v);
     soft_line(v,(Rect){0,h-v->bar,w,1});
     if (v->dragging>0 && v->dragging<t->count) {
         Rect divider=t->branches[v->dragging-1].divider;
