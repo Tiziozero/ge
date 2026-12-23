@@ -36,8 +36,29 @@ typedef struct { int server; char *dir, *root; } RootCache;
 // What a language server can be asked about the cursor.
 typedef enum { ASK_DEFINITION, ASK_HOVER, ASK_COMPLETION } Question;
 
-typedef struct {
+// ASTRA-6.2: an inactive workspace owns its buffers, shells and navigation history.
+typedef struct Session {
+    struct Session *next;
+    char name[64];
+    char *root, *previous_json;
     Workspace ws;
+    Shell shell;
+    Jump jumps[MAX_JUMPS];
+    int jump_count, jump_at;
+    int width, height;
+    bool maximized;
+} Session;
+
+typedef struct {
+    Session *parked;
+    int width, height;
+    bool maximized;
+    char filter[64];
+    Uint64 checkpoint;
+    char *previous_json;
+    Workspace ws;
+    bool force_quit;
+    char session[64]; /* ASTRA-6.2: current persistent workspace name */
     Keymap map;
     View view;
     SDL_Window *window;
@@ -70,6 +91,9 @@ typedef struct {
     bool busy;                 /* background work needs polling, as background() last said */
     Uint64 polled, settled;    /* when background work last ran, and when no events were last waiting */
 } App;
+static void session_command(App *a,const char *args);
+static void session_key(App *a,const char *name,bool printable);
+static void session_tick(App *a);
 static void call_lua(App *a, int nargs);
 static void finish_path(App *a);
 static void note_bookmarks(App *a, Panel *only);
@@ -92,7 +116,10 @@ static unsigned new_panel_id(void) {
 }
 
 static void title(App *a) {
-    SDL_SetWindowTitle(a->window,panel(a)->path ? panel(a)->path : "ge");
+    /* ASTRA-6.2: identify the active session in the window title. */
+    char text[1200];
+    SDL_snprintf(text,sizeof text,"[%s] %s",a->session,panel(a)->path ? panel(a)->path : "ge");
+    SDL_SetWindowTitle(a->window,text);
 }
 // Only for failures before the app can draw its own notices.
 static void fatal(App *a,const char *message) {
@@ -104,20 +131,20 @@ static void error(App *a,const char *message) {
                 sizeof a->view.notice);
 }
 
-static bool poll_terminals(App *a) {
+static bool poll_terminals(App *a,Workspace *ws) {
     bool running=false, changed=false;
-    for (int i=0;i<a->ws.count;i++) {
-        Page *p=&a->ws.pages[i];
+    for (int i=0;i<ws->count;i++) {
+        Page *p=&ws->pages[i];
         for (int j=0;j<p->layout.count;j++) {
             Panel *item=&p->panels[j];
             if (item->kind!=PANEL_TERMINAL) continue;
             Terminal *term=item->terminal;
             terminal_limit(term,a->map.scrollback);
-            if (terminal_poll(term) && i==a->ws.active) changed=true;
+            if (terminal_poll(term) && i==ws->active) changed=true;
             if (term->pty) running=true;
         }
     }
-    if (changed) a->redraw=true;
+    if (changed && ws==&a->ws) a->redraw=true;
     return running;
 }
 
@@ -133,7 +160,14 @@ static void saved_file(App *a, Panel *p);
 static void goto_problem(App *a, bool next);
 
 static bool background(App *a) {
-    bool running=poll_terminals(a);
+    bool running=poll_terminals(a,&a->ws);
+    for (Session *other=a->parked; other; other=other->next) {
+        running|=poll_terminals(a,&other->ws);
+        if (other->shell.process) {
+            shell_poll(&other->shell);
+            running=true;
+        }
+    }
     Shell *shell=&a->view.shell;
     Search *search=&a->view.search;
     if (search->thread && SDL_GetAtomicInt(&search->done)) {
@@ -163,6 +197,7 @@ static bool events_waiting(void) {
 static void show(App *a) {
     a->redraw=false;
     draw(&a->view);
+    if (!a->checkpoint) a->checkpoint=SDL_GetTicks()+900;
 }
 
 // Wait for input, waking up for background work and for the slideshow.
@@ -172,6 +207,7 @@ static void show(App *a) {
 static bool next_event(App *a,SDL_Event *event) {
     for (;;) {
         Uint64 now=SDL_GetTicks();
+        session_tick(a);
         bool waiting=events_waiting();
         if (!waiting) a->settled=now;
         // Terminals, searches and language servers are looked at between bursts of input,
@@ -190,6 +226,7 @@ static bool next_event(App *a,SDL_Event *event) {
         if (a->redraw) show(a);
         int wait=a->busy ? 16 : -1, slide=backdrop_wait(&a->view.backdrop);
         if (slide>=0 && (wait<0 || slide<wait)) wait=slide;
+        if (a->checkpoint && (wait<0 || wait>500)) wait=500;
         // Whatever wakes us starts a new burst of events.
         bool woken=wait<0 ? SDL_WaitEvent(event) : SDL_WaitEventTimeout(event,wait);
         a->settled=SDL_GetTicks();
@@ -405,10 +442,12 @@ static void close_tab(App *a) {
 }
 
 static bool confirm_quit(App *a) {
+    int active=a->ws.active;
     for (int i=0; i<a->ws.count; i++) {
         switch_tab(a,i);
         if (!confirm_page(a)) return false;
     }
+    switch_tab(a,active);
     return true;
 }
 
@@ -704,7 +743,9 @@ static bool start_panel(Panel *p,Command cmd,const char *dir) {
         if (!browse(&p->explorer,dir)) return false;
         p->kind=PANEL_EXPLORER;
     } else if (cmd==TERMINAL) {
-        p->terminal=terminal_open(80,24,dir);
+        char *cwd=dir ? NULL : SDL_GetCurrentDirectory();
+        p->terminal=terminal_open(80,24,dir ? dir : cwd);
+        SDL_free(cwd);
         if (!p->terminal) return false;
         p->kind=PANEL_TERMINAL;
     } else if (!init_editor(&p->editor,"",0)) return false;
@@ -1719,6 +1760,11 @@ static void dispatch_key(App *a, const char *name, bool printable) {
     Mode mode=input_mode(&a->view,scope,old);
     const char *token=printable && !strcmp(name," ") ? "Space" :
                       printable && !strcmp(name,",") ? "Comma" : name;
+    // ASTRA-6.2: literal search text takes priority over modal popup bindings.
+    if (a->view.popup.kind==POPUP_SESSIONS) {
+        session_key(a,name,printable);
+        return;
+    }
     // A Lua popup's own keys come before any binding.
     if (scope==S_POPUP && !*a->view.sequence && lua_popup_key(a,token)) return;
     Command cmd=lookup(&a->map,scope,mode,token);
@@ -2316,6 +2362,9 @@ static void key(App *a, SDL_KeyboardEvent k) {
     // Holding shift for a capital must not cancel a pending count or operator.
     case SDLK_LSHIFT: case SDLK_RSHIFT: case SDLK_LCTRL: case SDLK_RCTRL: case SDLK_LALT: case SDLK_RALT:
     case SDLK_LGUI: case SDLK_RGUI: case SDLK_MODE: case SDLK_CAPSLOCK: case SDLK_NUMLOCKCLEAR: return;
+    case SDLK_SPACE:
+        if (!ctrl && !alt) return;
+        name="Space"; break;
     case SDLK_ESCAPE: name="Escape"; break;
     case SDLK_LEFT: name="Left"; break;
     case SDLK_RIGHT: name="Right"; break;
@@ -3010,9 +3059,17 @@ static int ge_popup_select(lua_State *L) {
     return 0;
 }
 
+static int ge_sessions(lua_State *L) {
+    App *a=app_for(L);
+    View *v=&a->view;
+    if (!v->file_action && !v->search.mode && !v->popup.kind && !v->shell.editing)
+        session_command(a,"list");
+    return 0;
+}
+
 static void lua_api(lua_State *L, void *user) {
     static const luaL_Reg functions[]={
-        {"run",ge_run},{"message",ge_message},{"mode",ge_mode},{"path",ge_path},
+        {"sessions",ge_sessions},{"run",ge_run},{"message",ge_message},{"mode",ge_mode},{"path",ge_path},
         {"cursor",ge_cursor},{"set_cursor",ge_set_cursor},{"line",ge_line},
         {"line_count",ge_line_count},{"text",ge_text},{"selection",ge_selection},
         {"insert",ge_insert},{"set_line",ge_set_line},{"open",ge_open},{"shell",ge_shell},
@@ -3111,6 +3168,8 @@ static bool user_command(App *a,const char *name,const char *args,bool bang) {
     return true;
 }
 
+#include "sessions.h" /* ASTRA-6.2: session commands and persistence */
+
 static void run_command_line(App *a) {
     View *v=&a->view;
     char line[sizeof v->entry_name];
@@ -3154,6 +3213,7 @@ static void run_command_line(App *a) {
     while (SDL_isspace((unsigned char)*rest)) rest++;
     const char *args=rest;
 
+    if (!strcmp(name,"session")) { session_command(a,args); return; } /* ASTRA-6.2 */
     if (user_command(a,name,args,bang)) return;
     if (!strcmp(name,"w") || !strcmp(name,"write")) { save_command(a,args); return; }
     if (!strcmp(name,"q") || !strcmp(name,"quit")) { quit_command(a,bang); return; }
@@ -3166,9 +3226,7 @@ static void run_command_line(App *a) {
     }
     if (!strcmp(name,"qa") || !strcmp(name,"qall") || !strcmp(name,"quitall")) {
         // Closing the window asks about each unsaved file, unless ! drops them all.
-        if (bang)
-            for (int i=0;i<a->ws.count;i++)
-                for (int j=0;j<a->ws.pages[i].layout.count;j++) a->ws.pages[i].panels[j].editor.doc.dirty=false;
+        a->force_quit=bang;
         SDL_Event quit={.type=SDL_EVENT_QUIT};
         SDL_PushEvent(&quit);
         return;
@@ -3602,6 +3660,8 @@ static void take_definition(App *a) {
 int main(int argc, char **argv) {
     App a = {0};
     a.ws.count=1;
+    a.width=1000;
+    a.height=680;
     a.view.workspace=&a.ws;
     a.view.keys=&a.map;
     if (!SDL_Init(SDL_INIT_VIDEO) || !TTF_Init() ||
@@ -3626,6 +3686,10 @@ int main(int argc, char **argv) {
         picked_event=SDL_RegisterEvents(1);
         SDL_ShowOpenFolderDialog(folder_picked,NULL,a.window,NULL,false);
     } else if (argc>1) open_start(&a,argv[1]);
+    else session_start(&a);
+    // ASTRA-6.2: an explicit path opens independently of the last saved layout.
+    if (argc>1) session_fresh_name(&a,"workspace");
+    title(&a);
     show(&a);
     SDL_Event event;
     bool running=true;
@@ -3654,7 +3718,8 @@ int main(int argc, char **argv) {
         case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
             search_reset(&a.view.search);
             if (a.view.file_action) filename_key(&a,NULL,ESCAPE);
-            if (confirm_quit(&a)) running=false;
+            if (sessions_quit(&a)) running=false;
+            a.force_quit=false;
             break;
         case SDL_EVENT_KEY_DOWN:
             a.view.notice[0]=a.view.hint[0]=0;
@@ -3714,6 +3779,8 @@ int main(int argc, char **argv) {
         if (running) a.redraw=true;
     }
     search_reset(&a.view.search);
+    while (a.parked) session_free(&a.parked);
+    SDL_free(a.previous_json);
     popup_close(&a.view.popup);
     note_bookmarks(&a,NULL);
     bookmarks_free(&a.marks);

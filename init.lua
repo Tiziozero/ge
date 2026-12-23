@@ -253,6 +253,11 @@ map("global", "all", "ctrl+shift+c", "copy_os")
 map("global", "all", "ctrl+shift+x", "cut_os")
 map("global", "all", "ctrl+shift+v", "paste")
 
+-- ASTRA-6.2: type to filter sessions, arrows to select, Return to open.
+-- ctrl+n creates, ctrl+r renames, Delete removes a saved session.
+-- :session new NAME [directory], :session NAME, :session save, :session list
+map("global", "all", "alt+Space", function() ge.sessions() end)
+
 -- Display and configuration.
 map("global", "all", "ctrl+Plus", "zoom_in")
 map("global", "all", "ctrl+shift+Plus", "zoom_in")

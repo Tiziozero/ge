@@ -4,7 +4,7 @@
 // A floating list in the middle of the window: a title, rows to pick from, and a selection.
 // Bookmarks use it, and so can init.lua through ge.popup. Only one is open at a time.
 
-typedef enum { POPUP_NONE, POPUP_BOOKMARKS, POPUP_LUA } PopupKind;
+typedef enum { POPUP_NONE, POPUP_BOOKMARKS, POPUP_LUA, POPUP_SESSIONS } PopupKind;
 
 typedef struct {
     char *text;   /* in the main text color */
