@@ -703,7 +703,7 @@ ge.set("chat", {
     user_color = "foam",
 
     placeholder = "Hi, love~",
-    width = 400,
+    width = 800,
 
     prefill = true,
     hints = true,
